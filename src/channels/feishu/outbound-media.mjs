@@ -9,9 +9,15 @@ const fail = code => Object.assign(new Error(code), { code, outcome: 'failed' })
 const images = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
 const fileTypes = { '.pdf': 'pdf', '.doc': 'doc', '.xls': 'xls', '.ppt': 'ppt', '.mp4': 'mp4', '.opus': 'opus' };
 const inside = (root, path) => { const rel = relative(root, path); return rel && !rel.startsWith('../') && rel !== '..' && !isAbsolute(rel); };
-const identity = scope => JSON.stringify([scope.connectionId, scope.conversationId, scope.runId]);
+const executionScope = scope => scope.executionScope ?? '';
+// Keep the original three-field identity and chat directory for the default
+// scope so pre-002 manifests and files remain recoverable in place.
+const identity = scope => JSON.stringify(executionScope(scope)
+  ? [scope.connectionId, scope.conversationId, executionScope(scope), scope.runId]
+  : [scope.connectionId, scope.conversationId, scope.runId]);
 function validScope(scope) {
   if (!scope || ['connectionId', 'conversationId', 'runId'].some(key => typeof scope[key] !== 'string' || !scope[key] || scope[key].length > 255)) throw fail('invalid_artifact_scope');
+  if (typeof executionScope(scope) !== 'string' || executionScope(scope).length > 128) throw fail('invalid_artifact_scope');
 }
 function validName(name) {
   return typeof name === 'string' && name && name === basename(name) && name !== '.' && name !== '..'
@@ -52,7 +58,9 @@ export async function createOutboundMedia({ workspace, outboxDir, spoolDir, chat
     try { await handle.sync(); } finally { await handle.close(); }
   }
   const runDir = scope => join(spoolRoot, digest(identity(scope)));
-  const chatDir = scope => join(sourceRoot, digest(JSON.stringify([scope.connectionId, scope.conversationId])));
+  const chatDir = scope => join(sourceRoot, digest(JSON.stringify(executionScope(scope)
+    ? [scope.connectionId, scope.conversationId, executionScope(scope)]
+    : [scope.connectionId, scope.conversationId])));
   async function readBounded(path, limit) {
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -105,11 +113,13 @@ export async function createOutboundMedia({ workspace, outboxDir, spoolDir, chat
         const { bytes } = await readBounded(path, 65536);
         const manifest = JSON.parse(bytes.toString('utf8'));
         const ids = JSON.parse(manifest.identity);
-        if (!Array.isArray(ids) || ids.length !== 3) throw fail('invalid_artifact_manifest');
-        const owner = {connectionId:ids[0],conversationId:ids[1],runId:ids[2]};
+        if (!Array.isArray(ids) || ![3,4].includes(ids.length)) throw fail('invalid_artifact_manifest');
+        const owner = ids.length === 4
+          ? {connectionId:ids[0],conversationId:ids[1],executionScope:ids[2],runId:ids[3]}
+          : {connectionId:ids[0],conversationId:ids[1],executionScope:'',runId:ids[2]};
         validScope(owner); validateManifest(manifest, identity(owner));
         if (digest(identity(owner)) !== entry.name) throw fail('invalid_artifact_manifest');
-        if (owner.connectionId !== scope.connectionId || owner.conversationId !== scope.conversationId) continue;
+        if (owner.connectionId !== scope.connectionId || owner.conversationId !== scope.conversationId || executionScope(owner) !== executionScope(scope)) continue;
         for (const artifact of manifest.artifacts) {
           claimedStats.add(sourceStatKey(artifact.fileName,artifact.source));
           claimed.add(sourceVersion(artifact.fileName,artifact.source,artifact.sha256));
@@ -122,13 +132,15 @@ export async function createOutboundMedia({ workspace, outboxDir, spoolDir, chat
   const exclusive = operation => { const next = queue.then(operation); queue = next.catch(() => {}); return next; };
   async function resolveRef(scope, ref) {
     validScope(scope);
-    if (!ref || ref.runId !== scope.runId || ref.connectionId !== scope.connectionId || ref.conversationId !== scope.conversationId) throw fail('artifact_scope_mismatch');
+    if (!ref || ref.runId !== scope.runId || ref.connectionId !== scope.connectionId || ref.conversationId !== scope.conversationId
+        || executionScope(ref) !== executionScope(scope)) throw fail('artifact_scope_mismatch');
     const manifest = await load(scope);
     const artifact = manifest.artifacts.find(item => item.artifactId === ref.artifactId);
     if (!artifact) throw fail('artifact_not_found');
     return artifact;
   }
-  const reference = (scope, artifactId) => ({ connectionId: scope.connectionId, conversationId: scope.conversationId, runId: scope.runId, artifactId });
+  const reference = (scope, artifactId) => ({ connectionId: scope.connectionId, conversationId: scope.conversationId,
+    ...(executionScope(scope) ? {executionScope:executionScope(scope)} : {}), runId: scope.runId, artifactId });
   function result(scope, manifest) {
     return { artifacts: manifest.artifacts.map(artifact => ({ ref: reference(scope, artifact.artifactId),
       kind: artifact.kind, fileType: artifact.fileType, fileName: artifact.fileName, size: artifact.size })),
@@ -139,7 +151,7 @@ export async function createOutboundMedia({ workspace, outboxDir, spoolDir, chat
     prepare(scope) {
       return exclusive(async () => {
         validScope(scope);
-        if (scope.conversationType !== 'p2p') return { artifacts: [], failures: [], omitted: 0 };
+        if (scope.conversationType !== 'p2p' && !(scope.conversationType === 'group' && scope.groupOutputAllowed === true)) return { artifacts: [], failures: [], omitted: 0 };
         if (!Number.isFinite(scope.sinceMs) || scope.sinceMs <= 0) throw fail('invalid_artifact_turn_time');
         const dir = runDir(scope);
         try {

@@ -9,6 +9,12 @@ export function fields(value, allowed, required = []) {
   return value;
 }
 const digest = value => createHash('sha256').update(value).digest();
+export function deriveExecutionScope(callerId, namespace) {
+  identifier(callerId, 128);
+  if (namespace === undefined) return '';
+  if (typeof namespace !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(namespace)) throw new ApiError('invalid_execution_namespace');
+  return `system:${createHash('sha256').update(`${callerId}\0${namespace}`).digest('hex')}`;
+}
 function identifier(value, max = 512) {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new ApiError('invalid_identifier');
   return value;
@@ -59,12 +65,17 @@ export function createApi({ config, store, chat, tokens }) {
     const url = new URL(request.url, 'http://bridge.local');
     const path = url.pathname;
     if (request.method === 'POST' && path === '/v1/runs') {
-      const input = fields(await body(request, 512 * 1024), ['conversationId', 'idempotencyKey', 'text'], ['conversationId', 'idempotencyKey']);
+      const input = fields(await body(request, 512 * 1024), ['conversationId', 'idempotencyKey', 'text', 'executionNamespace'], ['conversationId', 'idempotencyKey']);
       if (typeof input.text !== 'string' || !input.text.trim()) throw new ApiError('invalid_text');
       if (Buffer.byteLength(input.text) > 64 * 1024) throw new ApiError('text_too_large', 413);
       authorize(client, input.conversationId);
+      const executionScope = deriveExecutionScope(client.id, input.executionNamespace);
+      const configuredGroup = config.routing.groups.some(group => group.conversationId === input.conversationId);
+      const conversationType = configuredGroup ? 'group' : await store.getConversationType({ connectionId, conversationId: input.conversationId });
+      if (!['p2p','group'].includes(conversationType)) throw new ApiError('conversation_type_unknown', 422);
       const idempotencyKey = identifier(`api:${client.id}:${input.idempotencyKey}`, 255);
-      const result = await store.enqueueJob({ connectionId, conversationId: input.conversationId, kind: 'agent', idempotencyKey, payload: { text: input.text, source: 'api', callerId: client.id } });
+      const result = await store.enqueueJob({ connectionId, conversationId: input.conversationId, executionScope, kind: 'agent', idempotencyKey, payload: { text: input.text, source: 'api', callerId: client.id, conversationType,
+        ...(input.executionNamespace === undefined ? {} : { executionNamespace: input.executionNamespace }) } });
       return { status: 202, body: { id: result.id, duplicate: result.duplicate } };
     }
     const run = /^\/v1\/runs\/([\w-]+)(\/(?:events|attempt))?$/.exec(path);
@@ -146,11 +157,11 @@ export function createApi({ config, store, chat, tokens }) {
       return { status: 200, body: { ...publicJob(row), blocked: row.blocked ?? false, predecessorStatus: row.predecessorStatus ?? null } };
     }
     if (request.method === 'POST' && path === '/v1/sessions/reset') {
-      const input = fields(await body(request), ['conversationId', 'generation'], ['conversationId']);
+      const input = fields(await body(request), ['conversationId', 'generation', 'executionNamespace'], ['conversationId']);
       authorize(client, input.conversationId);
       if (!client.admin) throw new ApiError('forbidden', 403);
       if (!Number.isInteger(input.generation) || input.generation < 1) throw new ApiError('invalid_generation');
-      return { status: 200, body: await store.resetSession({ connectionId, conversationId: input.conversationId, agentId: 'codex', expectedGeneration: input.generation }) };
+      return { status: 200, body: await store.resetSession({ connectionId, conversationId: input.conversationId, executionScope: deriveExecutionScope(client.id,input.executionNamespace), agentId: 'codex', expectedGeneration: input.generation }) };
     }
     throw new ApiError('not_found', 404);
   };

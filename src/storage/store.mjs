@@ -7,6 +7,7 @@ import { StoreError } from './errors.mjs';
 import { recoveryOperations } from './recovery.mjs';
 import { rotationOperations } from './rotation.mjs';
 import { steeringOperations } from './steering.mjs';
+import { feedbackOperations } from './feedback.mjs';
 
 const json = (value) => JSON.stringify(value);
 function canonical(value) {
@@ -18,7 +19,12 @@ const hash = (value) => createHash('sha256').update(json(canonical(value))).dige
 const decode = (row) => row && Object.fromEntries(Object.entries(row).map(([key, value]) => [key.replace(/_([a-z])/g, (_, c) => c.toUpperCase()), value]));
 function text(value, max = 255) { if (typeof value !== 'string' || !value.length || value.length > max) throw new StoreError('invalid_store_input'); return value; }
 function limit(value = 50) { if (!Number.isInteger(value) || value < 1 || value > 100) throw new StoreError('invalid_store_limit'); return value; }
-function scope(input) { return [text(input.connectionId, 128), text(input.conversationId)]; }
+function executionScope(input) {
+  if (input.executionScope === undefined || input.executionScope === '') return '';
+  return text(input.executionScope, 128);
+}
+function chatScope(input) { return [text(input.connectionId, 128), text(input.conversationId)]; }
+function scope(input) { return [...chatScope(input), executionScope(input)]; }
 function lease(input) { text(input.id, 36); text(input.leaseToken, 36); }
 
 export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWriterLost, now = Date.now }) {
@@ -45,51 +51,51 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
       if (active) activeConnections.delete(active);
     }
   };
-  async function claimThread(c, connectionId, conversationId, agentId, nativeThreadId) {
+  async function claimThread(c, connectionId, conversationId, executionScope, agentId, nativeThreadId) {
     if (nativeThreadId == null) return;
     text(nativeThreadId);
-    await c.execute(`INSERT INTO bridge_thread_owners (connection_id,native_thread_id,conversation_id,agent_id)
-      VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE native_thread_id=native_thread_id`, [connectionId,nativeThreadId,conversationId,agentId]);
-    const [[owner]] = await c.execute(`SELECT conversation_id,agent_id,resource_retired_at FROM bridge_thread_owners
+    await c.execute(`INSERT INTO bridge_thread_owners (connection_id,native_thread_id,conversation_id,execution_scope,agent_id)
+      VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE native_thread_id=native_thread_id`, [connectionId,nativeThreadId,conversationId,executionScope,agentId]);
+    const [[owner]] = await c.execute(`SELECT conversation_id,execution_scope,agent_id,resource_retired_at FROM bridge_thread_owners
       WHERE connection_id=? AND native_thread_id=? FOR UPDATE`, [connectionId,nativeThreadId]);
     if (owner.resource_retired_at != null) throw new StoreError('resource_retired');
-    if (owner.conversation_id !== conversationId || owner.agent_id !== agentId) throw new StoreError('thread_scope_conflict');
+    if (owner.conversation_id !== conversationId || owner.execution_scope !== executionScope || owner.agent_id !== agentId) throw new StoreError('thread_scope_conflict');
   }
-  async function lockRegistration(c, connectionId, conversationId) {
+  async function lockRegistration(c, connectionId, conversationId, executionScope) {
     // Lock before allocating inbox/job sequences. Otherwise a later transaction
     // may commit first and become runnable while an earlier sequence is hidden.
-    await c.execute(`INSERT INTO bridge_registration_scopes (connection_id,conversation_id)
-      VALUES (?,?) ON DUPLICATE KEY UPDATE conversation_id=conversation_id`, [connectionId,conversationId]);
+    await c.execute(`INSERT INTO bridge_registration_scopes (connection_id,conversation_id,execution_scope)
+      VALUES (?,?,?) ON DUPLICATE KEY UPDATE conversation_id=conversation_id`, [connectionId,conversationId,executionScope]);
   }
   async function insertJob(c, input) {
-    const [connectionId, conversationId] = scope(input);
-    await lockRegistration(c,connectionId,conversationId);
+    const [connectionId, conversationId, executionScope] = scope(input);
+    await lockRegistration(c,connectionId,conversationId,executionScope);
     if (!['agent', 'hook'].includes(input.kind)) throw new StoreError('invalid_job_kind');
     const hookId = input.kind === 'hook' ? text(input.hookId, 128) : '';
     const key = text(input.idempotencyKey);
-    const payloadHash = hash({ conversationId, payload: input.payload });
+    const payloadHash = hash(executionScope ? { conversationId, executionScope, payload: input.payload } : { conversationId, payload: input.payload });
     const id = randomUUID();
-    await c.execute(`INSERT INTO bridge_jobs (id,kind,connection_id,conversation_id,hook_id,idempotency_key,event_id,source_sequence,payload_hash,payload,next_attempt_at,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id`, [id,input.kind,connectionId,conversationId,hookId,key,input.eventId ?? null,input.sourceSequence ?? null,payloadHash,json(input.payload),now(),now(),now()]);
+    await c.execute(`INSERT INTO bridge_jobs (id,kind,connection_id,conversation_id,execution_scope,hook_id,idempotency_key,event_id,source_sequence,payload_hash,payload,next_attempt_at,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id`, [id,input.kind,connectionId,conversationId,executionScope,hookId,key,input.eventId ?? null,input.sourceSequence ?? null,payloadHash,json(input.payload),now(),now(),now()]);
     const [[row]] = await c.execute('SELECT id,payload_hash FROM bridge_jobs WHERE connection_id=? AND kind=? AND hook_id=? AND idempotency_key=?', [connectionId,input.kind,hookId,key]);
     if (row.payload_hash !== payloadHash) throw new StoreError('job_conflict');
     return { id: row.id, duplicate: row.id !== id };
   }
   async function insertOutbox(c, input) {
-    const [connectionId, conversationId] = scope(input);
+    const [connectionId, conversationId, executionScope] = scope(input);
     const key = text(input.idempotencyKey);
-    if (!['create','reply','reaction','upload','update','artifact_upload','artifact_send'].includes(input.kind)) throw new StoreError('invalid_outbox_kind');
+    if (!['create','reply','reaction','upload','update','artifact_upload','artifact_send','feedback_create','feedback_patch','feedback_post','feedback_reaction_add','feedback_reaction_remove'].includes(input.kind)) throw new StoreError('invalid_outbox_kind');
     if (input.kind.startsWith('artifact_')) {
       const artifactScope = input.payload?.scope;
       const ref = input.payload?.ref;
       if (!input.jobId || !artifactScope || !ref || artifactScope.connectionId !== connectionId
-          || artifactScope.conversationId !== conversationId || artifactScope.runId !== input.jobId
+          || artifactScope.conversationId !== conversationId || (artifactScope.executionScope ?? '') !== executionScope || artifactScope.runId !== input.jobId
           || ref.connectionId !== connectionId || ref.conversationId !== conversationId
-          || ref.runId !== input.jobId) throw new StoreError('invalid_artifact_effect');
+          || (ref.executionScope ?? '') !== executionScope || ref.runId !== input.jobId) throw new StoreError('invalid_artifact_effect');
       text(ref.artifactId);
       if (input.kind === 'artifact_send') {
         const [[predecessor]] = await c.execute(`SELECT kind,job_id,payload FROM bridge_outbox
-          WHERE id=? AND connection_id=? AND conversation_id=?`, [text(input.predecessorId,36),connectionId,conversationId]);
+          WHERE id=? AND connection_id=? AND conversation_id=? AND execution_scope=?`, [text(input.predecessorId,36),connectionId,conversationId,executionScope]);
         if (!predecessor || predecessor.kind !== 'artifact_upload' || predecessor.job_id !== input.jobId
             || hash(predecessor.payload.ref) !== hash(ref)) throw new StoreError('invalid_artifact_effect');
       }
@@ -101,28 +107,30 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
         if (!existing) throw new StoreError('resource_retired');
       }
     }
-    const payloadHash = hash({ conversationId, kind: input.kind, payload: input.payload });
+    const payloadHash = hash(executionScope
+      ? { conversationId, executionScope, kind: input.kind, payload: input.payload }
+      : { conversationId, kind: input.kind, payload: input.payload });
     const id = randomUUID();
-    await c.execute(`INSERT INTO bridge_outbox (id,connection_id,conversation_id,idempotency_key,kind,payload_hash,payload,job_id,predecessor_id,platform_uuid,next_attempt_at,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id`, [id,connectionId,conversationId,key,input.kind,payloadHash,json(input.payload),input.jobId ?? null,input.predecessorId ?? null,input.platformUuid ?? randomUUID(),now(),now(),now()]);
+    await c.execute(`INSERT INTO bridge_outbox (id,connection_id,conversation_id,execution_scope,idempotency_key,kind,payload_hash,payload,job_id,predecessor_id,platform_uuid,next_attempt_at,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id`, [id,connectionId,conversationId,executionScope,key,input.kind,payloadHash,json(input.payload),input.jobId ?? null,input.predecessorId ?? null,input.platformUuid ?? randomUUID(),now(),now(),now()]);
     const [[row]] = await c.execute('SELECT id,payload_hash,platform_uuid,job_id,predecessor_id FROM bridge_outbox WHERE connection_id=? AND idempotency_key=?', [connectionId,key]);
     if (row.payload_hash !== payloadHash || row.job_id !== (input.jobId ?? null) || row.predecessor_id !== (input.predecessorId ?? null)) throw new StoreError('outbox_conflict');
     return { id: row.id, platformUuid: row.platform_uuid, predecessorId: row.predecessor_id, duplicate: row.id !== id };
   }
   async function owned(c, table, input) {
     lease(input);
-    const columns = table === 'bridge_jobs' ? 'id,kind,connection_id,conversation_id' : 'id,job_id';
+    const columns = table === 'bridge_jobs' ? 'id,kind,connection_id,conversation_id,execution_scope' : 'id,job_id,connection_id,conversation_id,execution_scope';
     const [[row]] = await c.execute(`SELECT ${columns},status,lease_token,lease_expires_at FROM ${table} WHERE id=? FOR UPDATE`, [input.id]);
     if (!row || row.lease_token !== input.leaseToken || row.status !== 'running' || Number(row.lease_expires_at) <= now()) throw new StoreError('stale_lease');
     return row;
   }
   async function releaseAttempt(c, jobId) {
-    const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,agent_id,generation
+    const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,execution_scope,agent_id,generation
       FROM bridge_attempts WHERE job_id=?`, [jobId]);
     if (!attempt) return;
     const [result] = await c.execute(`UPDATE bridge_sessions SET active_run_id=NULL,updated_at=?
-      WHERE connection_id=? AND conversation_id=? AND agent_id=? AND generation=? AND active_run_id=?`, [
-      now(), attempt.connection_id, attempt.conversation_id, attempt.agent_id, attempt.generation, jobId,
+      WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? AND generation=? AND active_run_id=?`, [
+      now(), attempt.connection_id, attempt.conversation_id, attempt.execution_scope, attempt.agent_id, attempt.generation, jobId,
     ]);
     if (!result.affectedRows) throw new StoreError('session_conflict');
   }
@@ -140,7 +148,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
           (j.status='running' AND j.lease_expires_at<=?)
         ) AND (j.kind<>'hook' OR NOT EXISTS (
           SELECT 1 FROM bridge_jobs prior
-          WHERE prior.connection_id=j.connection_id AND prior.conversation_id=j.conversation_id
+            WHERE prior.connection_id=j.connection_id AND prior.conversation_id=j.conversation_id AND prior.execution_scope=j.execution_scope
             AND prior.hook_id=j.hook_id AND prior.kind='hook'
             AND prior.status NOT IN ('succeeded','failed','cancelled') AND prior.sequence<j.sequence
         ))`;
@@ -149,7 +157,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
         // An expired send lease is ambiguous, including after process death.
         await c.execute("UPDATE bridge_outbox SET status='unknown',lease_token=NULL,lease_owner=NULL WHERE status='running' AND lease_expires_at<=? ORDER BY lease_expires_at,id LIMIT 100", [now()]);
         condition = `((j.status='pending' AND j.next_attempt_at<=?) OR
-          (j.status='unknown' AND j.kind IN ('create','reply','artifact_send') AND j.first_attempt_at>? AND j.next_attempt_at<=?))
+          (j.status='unknown' AND j.kind IN ('create','reply','artifact_send','feedback_create','feedback_post') AND j.first_attempt_at>? AND j.next_attempt_at<=?))
           AND (j.predecessor_id IS NULL OR EXISTS (
             SELECT 1 FROM bridge_outbox predecessor WHERE predecessor.id=j.predecessor_id AND predecessor.status='sent'
           ))`;
@@ -174,11 +182,12 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
     ...recoveryOperations({ read, write, now, hash, decode, claimThread }),
     ...rotationOperations({write,now,hash,owned}),
     ...steeringOperations({read,write,now,hash,decode}),
+    ...feedbackOperations({read,write,now,insertOutbox}),
     assertCurrent: () => assertSchemaCurrent(pool),
     async close() { await writer.close(); await pool.end(); },
     acceptInbound(input) {
       return write(async (c) => {
-        const [connectionId, conversationId] = scope(input);
+        const [connectionId, conversationId] = chatScope(input);
         const source = input.source ?? input.payload?.source ?? 'live';
         const conversationType = input.conversationType ?? input.payload?.conversationType ?? 'unknown';
         if (!['live', 'history_catchup'].includes(source) || !['p2p', 'group', 'unknown'].includes(conversationType)
@@ -186,7 +195,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
           || (input.payload?.conversationType && input.payload.conversationType !== conversationType)) {
           throw new StoreError('invalid_inbound_source');
         }
-        await lockRegistration(c, connectionId, conversationId);
+        await lockRegistration(c, connectionId, conversationId, '');
         if (conversationType !== 'unknown') {
           await c.execute(`INSERT INTO bridge_conversations (connection_id,conversation_id,conversation_type)
             VALUES (?,?,?) ON DUPLICATE KEY UPDATE conversation_id=conversation_id`, [connectionId, conversationId, conversationType]);
@@ -232,7 +241,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
           await c.execute(`INSERT INTO bridge_message_tombstones (connection_id,message_id,created_at)
             VALUES (?,?,?) ON DUPLICATE KEY UPDATE message_id=message_id`, [connectionId,text(input.recalledMessageId),now()]);
         }
-        const common = { connectionId,conversationId,eventId:id,sourceSequence:row.sequence,idempotencyKey:input.eventKey };
+        const common = { connectionId,conversationId,executionScope:'',eventId:id,sourceSequence:row.sequence,idempotencyKey:input.eventKey };
         const agent = input.agentJob ? await insertJob(c,{...common,kind:'agent',payload:input.agentJob.payload}) : null;
         const hooks = [];
         for (const hook of input.hooks ?? []) {
@@ -250,6 +259,13 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
           ORDER BY conversation_id LIMIT ${take + 1}`, [text(input.connectionId,128), input.afterConversationId === undefined ? '' : text(input.afterConversationId)]);
         const items = rows.slice(0,take).map(decode);
         return {items,nextCursor:rows.length>take ? items.at(-1).conversationId : null};
+      });
+    },
+    getConversationType(input) {
+      return read(async (c) => {
+        const [[row]] = await c.execute(`SELECT conversation_type FROM bridge_conversations
+          WHERE connection_id=? AND conversation_id=?`, chatScope(input));
+        return row?.conversation_type ?? null;
       });
     },
     enqueueJob: (input) => write((c)=>insertJob(c,input)),
@@ -271,7 +287,18 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
         const row = await owned(c, 'bridge_jobs', input);
         await releaseAttempt(c, row.id);
         const outbox = [];
-        let predecessorId = null;
+        let predecessorId = input.predecessorId ?? null;
+        if (predecessorId) {
+          const [[predecessor]] = await c.execute(`SELECT effect.id,effect.connection_id,effect.conversation_id,effect.execution_scope,effect.payload,feedback.desired_status
+            FROM bridge_feedback feedback JOIN bridge_outbox effect ON effect.id=feedback.card_tail_id
+            WHERE feedback.run_id=? AND effect.id=? FOR UPDATE`, [row.id,text(predecessorId,36)]);
+          if (!predecessor || predecessor.connection_id !== row.connection_id || predecessor.conversation_id !== row.conversation_id
+              || predecessor.execution_scope !== row.execution_scope || predecessor.payload?.feedbackRunId !== row.id
+              || !['completed','failed','interrupted'].includes(predecessor.desired_status)
+              || predecessor.payload?.feedbackTerminalStatus !== predecessor.desired_status) {
+            throw new StoreError('invalid_outbox_predecessor');
+          }
+        }
         let predecessorKey;
         for (const effect of input.outbox ?? []) {
           if (effect.predecessorIdempotencyKey !== undefined && effect.predecessorIdempotencyKey !== predecessorKey) {
@@ -279,7 +306,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
           }
           const recorded = await insertOutbox(c, {
             ...effect, predecessorId, connectionId: row.connection_id,
-            conversationId: row.conversation_id, jobId: row.id,
+            conversationId: row.conversation_id, executionScope: row.execution_scope, jobId: row.id,
           });
           outbox.push(recorded);
           predecessorId = recorded.id;
@@ -340,23 +367,23 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
       return write(async (c) => {
         const job = await owned(c, 'bridge_jobs', input);
         if (job.kind !== 'agent') throw new StoreError('invalid_job_kind');
-        const [[existing]] = await c.execute(`SELECT job_id,connection_id,conversation_id,agent_id,
+        const [[existing]] = await c.execute(`SELECT job_id,connection_id,conversation_id,execution_scope,agent_id,
           generation,native_thread_id,native_turn_id,created_at FROM bridge_attempts WHERE job_id=?`, [job.id]);
         if (existing) return { ...decode(existing), recoveryRequired: true };
         const [[steering]] = await c.execute(`SELECT status FROM bridge_steering
           WHERE guidance_job_id=? AND status IN ('intent','unknown') LIMIT 1`, [job.id]);
         if (steering) throw new StoreError('steer_recovery_required');
-        const key = [job.connection_id, job.conversation_id, text(input.agentId, 128)];
-        await c.execute(`INSERT INTO bridge_sessions (connection_id,conversation_id,agent_id,updated_at)
-          VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE agent_id=agent_id`, [...key, now()]);
+        const key = [job.connection_id, job.conversation_id, job.execution_scope, text(input.agentId, 128)];
+        await c.execute(`INSERT INTO bridge_sessions (connection_id,conversation_id,execution_scope,agent_id,updated_at)
+          VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE agent_id=agent_id`, [...key, now()]);
         const [[session]] = await c.execute(`SELECT generation,native_thread_id,active_run_id FROM bridge_sessions
-          WHERE connection_id=? AND conversation_id=? AND agent_id=? FOR UPDATE`, key);
+          WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? FOR UPDATE`, key);
         if (session.active_run_id) throw new StoreError('session_busy');
         await c.execute(`UPDATE bridge_sessions SET active_run_id=?,updated_at=?
-          WHERE connection_id=? AND conversation_id=? AND agent_id=?`, [job.id, now(), ...key]);
+          WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=?`, [job.id, now(), ...key]);
         await c.execute(`INSERT INTO bridge_attempts
-          (job_id,connection_id,conversation_id,agent_id,generation,native_thread_id,created_at)
-          VALUES (?,?,?,?,?,?,?)`, [job.id, ...key, session.generation, session.native_thread_id, now()]);
+          (job_id,connection_id,conversation_id,execution_scope,agent_id,generation,native_thread_id,created_at)
+          VALUES (?,?,?,?,?,?,?,?)`, [job.id, ...key, session.generation, session.native_thread_id, now()]);
         return {
           jobId: job.id, generation: session.generation,
           nativeThreadId: session.native_thread_id, recoveryRequired: false,
@@ -366,7 +393,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
     bindAgentAttempt(input) {
       return write(async (c) => {
         await owned(c, 'bridge_jobs', input);
-        const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,agent_id,
+        const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,execution_scope,agent_id,
           generation,native_thread_id,native_turn_id,created_at FROM bridge_attempts WHERE job_id=? FOR UPDATE`, [input.id]);
         if (!attempt || String(attempt.generation) !== String(input.expectedGeneration)) {
           throw new StoreError('session_conflict');
@@ -379,12 +406,12 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
         }
         const [result] = await c.execute(`UPDATE bridge_sessions SET native_thread_id=?,updated_at=?,
           last_message_at=IF(? IS NOT NULL,GREATEST(COALESCE(last_message_at,0),?),last_message_at)
-          WHERE connection_id=? AND conversation_id=? AND agent_id=? AND generation=? AND active_run_id=?`, [
+          WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? AND generation=? AND active_run_id=?`, [
           text(input.nativeThreadId), now(), input.nativeTurnId ?? null, attempt.created_at, attempt.connection_id, attempt.conversation_id,
-          attempt.agent_id, input.expectedGeneration, input.id,
+          attempt.execution_scope, attempt.agent_id, input.expectedGeneration, input.id,
         ]);
         if (!result.affectedRows) throw new StoreError('session_conflict');
-        await claimThread(c, attempt.connection_id, attempt.conversation_id, attempt.agent_id, input.nativeThreadId);
+        await claimThread(c, attempt.connection_id, attempt.conversation_id, attempt.execution_scope, attempt.agent_id, input.nativeThreadId);
         await c.execute(`UPDATE bridge_attempts SET native_thread_id=?,
           native_turn_id=COALESCE(?,native_turn_id) WHERE job_id=?`, [input.nativeThreadId, input.nativeTurnId ?? null, input.id]);
         return { bound: true };
@@ -417,7 +444,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
       const take = limit(input.limit);
       const cursor = input.afterId == null ? '' : text(input.afterId,36);
       return read(async (c) => {
-        const [rows] = await c.execute(`SELECT id,connection_id,conversation_id,job_id,payload
+        const [rows] = await c.execute(`SELECT id,connection_id,conversation_id,execution_scope,job_id,payload
           FROM bridge_outbox WHERE cleanup_pending=TRUE AND id>?
           ORDER BY id LIMIT ${take + 1}`, [cursor]);
         const items = rows.slice(0,take).map(decode);
@@ -428,10 +455,10 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
       const key = [text(input.id,36),...scope(input)];
       return write(async (c) => {
         const [[row]] = await c.execute(`SELECT id FROM bridge_outbox WHERE id=? AND connection_id=?
-          AND conversation_id=? AND status='sent' AND kind='artifact_send'`, key);
+          AND conversation_id=? AND execution_scope=? AND status='sent' AND kind='artifact_send'`, key);
         if (!row) throw new StoreError('cleanup_conflict');
         await c.execute(`UPDATE bridge_outbox SET cleanup_pending=FALSE WHERE id=?
-          AND connection_id=? AND conversation_id=? AND status='sent' AND kind='artifact_send'`, key);
+          AND connection_id=? AND conversation_id=? AND execution_scope=? AND status='sent' AND kind='artifact_send'`, key);
         return {completed:true};
       });
     },
@@ -439,22 +466,22 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
       const key=[...scope(input),text(input.agentId,128)];
       return read(async(c)=>{
         const [[row]]=await c.execute(`SELECT
-          (SELECT active_run_id FROM bridge_sessions WHERE connection_id=? AND conversation_id=? AND agent_id=?) AS active_run_id,
+          (SELECT active_run_id FROM bridge_sessions WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=?) AS active_run_id,
           EXISTS(SELECT 1 FROM bridge_steering guidance JOIN bridge_jobs job ON job.id=guidance.guidance_job_id
-            WHERE guidance.connection_id=? AND guidance.conversation_id=? AND guidance.agent_id=?
+            WHERE guidance.connection_id=? AND guidance.conversation_id=? AND guidance.execution_scope=? AND guidance.agent_id=?
               AND guidance.status IN ('intent','unknown') AND job.status IN ('pending','running','unknown') LIMIT 1) AS unresolved_guidance`,[...key,...key]);
         return {activeRunId:row.active_run_id,unresolvedGuidance:Number(row.unresolved_guidance) === 1};
       });
     },
-    getSession: (input)=>read(async(c)=>{const [[row]]=await c.execute('SELECT * FROM bridge_sessions WHERE connection_id=? AND conversation_id=? AND agent_id=?',[...scope(input),text(input.agentId,128)]);return decode(row) ?? null;}),
+    getSession: (input)=>read(async(c)=>{const [[row]]=await c.execute('SELECT * FROM bridge_sessions WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=?',[...scope(input),text(input.agentId,128)]);return decode(row) ?? null;}),
     setSession(input) {
       return write(async (c) => {
         const key = [...scope(input), text(input.agentId,128)];
         if (input.expectedGeneration === 0) {
           try {
             await c.execute(`INSERT INTO bridge_sessions
-              (connection_id,conversation_id,agent_id,native_thread_id,active_run_id,updated_at)
-              VALUES (?,?,?,?,?,?)`, [...key,input.nativeThreadId ?? null,input.activeRunId ?? null,now()]);
+              (connection_id,conversation_id,execution_scope,agent_id,native_thread_id,active_run_id,updated_at)
+              VALUES (?,?,?,?,?,?,?)`, [...key,input.nativeThreadId ?? null,input.activeRunId ?? null,now()]);
           } catch (error) {
             if (error.code === 'ER_DUP_ENTRY') throw new StoreError('session_conflict');
             throw error;
@@ -463,7 +490,7 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
           return {generation:1};
         }
         const [result] = await c.execute(`UPDATE bridge_sessions SET native_thread_id=?,active_run_id=?,updated_at=?
-          WHERE connection_id=? AND conversation_id=? AND agent_id=? AND generation=? AND active_run_id IS NULL`, [
+          WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? AND generation=? AND active_run_id IS NULL`, [
           input.nativeThreadId ?? null,input.activeRunId ?? null,now(),...key,input.expectedGeneration,
         ]);
         if (!result.affectedRows) throw new StoreError('session_conflict');
@@ -471,11 +498,28 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
         return {generation:input.expectedGeneration};
       });
     },
-    resetSession(input) { return write(async(c)=>{const [result]=await c.execute('UPDATE bridge_sessions SET generation=generation+1,native_thread_id=NULL,updated_at=? WHERE connection_id=? AND conversation_id=? AND agent_id=? AND generation=? AND active_run_id IS NULL',[now(),...scope(input),text(input.agentId,128),input.expectedGeneration]);if(!result.affectedRows)throw new StoreError('session_busy_or_conflict');return {generation:Number(input.expectedGeneration)+1};}); },
+    resetSession(input) { return write(async(c)=>{const [result]=await c.execute('UPDATE bridge_sessions SET generation=generation+1,native_thread_id=NULL,updated_at=? WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? AND generation=? AND active_run_id IS NULL',[now(),...scope(input),text(input.agentId,128),input.expectedGeneration]);if(!result.affectedRows)throw new StoreError('session_busy_or_conflict');return {generation:Number(input.expectedGeneration)+1};}); },
     appendRunEvent(input) { return write(async(c)=>{const digest=hash({type:input.type,payload:input.payload}); await c.execute('INSERT INTO bridge_run_events (run_id,event_key,type,payload_hash,payload,created_at) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE sequence=sequence',[text(input.runId,36),text(input.eventKey),text(input.type,64),digest,json(input.payload),now()]);const [[row]]=await c.execute('SELECT sequence,payload_hash FROM bridge_run_events WHERE run_id=? AND event_key=?',[input.runId,input.eventKey]);if(row.payload_hash!==digest)throw new StoreError('run_event_conflict');return {sequence:row.sequence};}); },
     readRunEvents: (input)=>read(async(c)=>{const [rows]=await c.execute(`SELECT sequence,run_id,event_key,type,payload,created_at FROM bridge_run_events WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ${limit(input.limit)}`,[text(input.runId,36),input.afterSequence ?? 0]);return rows.map(decode);}),
-    readPassiveContext: (input)=>read(async(c)=>{const [rows]=await c.execute(`SELECT sequence,id,message_id,payload,occurred_at FROM bridge_inbox WHERE connection_id=? AND conversation_id=? AND passive_context=TRUE AND context_run_id IS NULL AND NOT EXISTS (SELECT 1 FROM bridge_message_tombstones t WHERE t.connection_id=bridge_inbox.connection_id AND t.message_id=bridge_inbox.message_id) AND sequence>? ORDER BY sequence LIMIT ${limit(input.limit)}`,[...scope(input),input.afterSequence ?? 0]);return rows.map(decode);}),
-    consumePassiveContext(input) { return write(async(c)=>{await c.execute('UPDATE bridge_inbox SET context_run_id=? WHERE connection_id=? AND conversation_id=? AND passive_context=TRUE AND context_run_id IS NULL AND sequence<=?',[text(input.runId,36),...scope(input),input.throughSequence]);return {consumed:true};}); },
+    readPassiveContext: (input)=>read(async(c)=>{
+      const take=limit(input.limit ?? 10);if(take>10)throw new StoreError('invalid_store_limit');
+      if(executionScope(input))return [];
+      if(!Number.isSafeInteger(input.fromOccurredAt)||!Number.isSafeInteger(input.throughOccurredAt)||input.fromOccurredAt<0||input.throughOccurredAt<input.fromOccurredAt)throw new StoreError('invalid_context_window');
+      const exclude=input.excludeMessageId === undefined ? '' : text(input.excludeMessageId);
+      const [rows]=await c.execute(`SELECT sequence,id,message_id,payload,occurred_at FROM bridge_inbox
+        WHERE connection_id=? AND conversation_id=? AND passive_context=TRUE AND context_run_id IS NULL
+          AND occurred_at>=? AND occurred_at<=? AND message_id<>?
+          AND NOT EXISTS (SELECT 1 FROM bridge_message_tombstones t WHERE t.connection_id=bridge_inbox.connection_id AND t.message_id=bridge_inbox.message_id)
+        ORDER BY occurred_at DESC,sequence DESC LIMIT ${take}`,[...chatScope(input),input.fromOccurredAt,input.throughOccurredAt,exclude]);
+      return rows.reverse().map(decode);
+    }),
+    consumePassiveContext(input) { return write(async(c)=>{
+      if(executionScope(input))return {consumed:0};
+      if(!Array.isArray(input.sequences)||input.sequences.length<1||input.sequences.length>10||input.sequences.some(value=>!Number.isSafeInteger(Number(value))||Number(value)<1))throw new StoreError('invalid_context_sequences');
+      const sequences=[...new Set(input.sequences.map(Number))];
+      const [result]=await c.execute(`UPDATE bridge_inbox SET context_run_id=? WHERE connection_id=? AND conversation_id=? AND passive_context=TRUE AND context_run_id IS NULL AND sequence IN (${sequences.map(()=>'?').join(',')})`,[text(input.runId,36),...chatScope(input),...sequences]);
+      return {consumed:result.affectedRows};
+    }); },
     excludeMessage(input) { return write(async(c)=>{await c.execute('INSERT INTO bridge_message_tombstones (connection_id,message_id,created_at) VALUES (?,?,?) ON DUPLICATE KEY UPDATE message_id=message_id',[text(input.connectionId,128),text(input.messageId),now()]);return {excluded:true};}); },
     getCursor: (input)=>read(async(c)=>{const [[row]]=await c.execute('SELECT version,value FROM bridge_cursors WHERE connection_id=? AND cursor_key=?',[text(input.connectionId,128),text(input.key)]);return row ?? null;}),
     setCursor(input) { return write(async(c)=>{const key=[text(input.connectionId,128),text(input.key)];if(input.expectedVersion===0){try{await c.execute('INSERT INTO bridge_cursors (connection_id,cursor_key,version,value,updated_at) VALUES (?,?,1,?,?)',[...key,json(input.value),now()]);}catch(e){if(e.code==='ER_DUP_ENTRY')throw new StoreError('cursor_conflict');throw e;}}else{const [r]=await c.execute('UPDATE bridge_cursors SET version=version+1,value=?,updated_at=? WHERE connection_id=? AND cursor_key=? AND version=?',[json(input.value),now(),...key,input.expectedVersion]);if(!r.affectedRows)throw new StoreError('cursor_conflict');}return {version:Number(input.expectedVersion)+1};}); },

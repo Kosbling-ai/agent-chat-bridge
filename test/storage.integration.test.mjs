@@ -9,10 +9,11 @@ const refs=Object.fromEntries(['host','port','user','password','database'].map(k
 test('real isolated MySQL: migrations, atomic inbox/jobs, fencing, outbox, sessions and cursors',{skip:!enabled,timeout:40000},async()=>{
  const pool=createPoolFromEnvironment(refs);
  const [[version]]=await pool.query('SELECT VERSION() AS version');console.log('Isolated MySQL version:',version.version);
+ let store;
+ try {
  await assert.rejects(assertSchemaCurrent(pool),{code:'schema_migration_required'});
  assert.equal((await migrate(pool)).applied,true);assert.equal((await migrate(pool)).applied,false);
- let clock=Date.now();const store=await createMysqlStore({pool,now:()=>clock,onWriterLost:async()=>{throw new Error('synthetic observer failure');}});
- try{
+ let clock=Date.now();store=await createMysqlStore({pool,now:()=>clock,onWriterLost:async()=>{throw new Error('synthetic observer failure');}});
  const second=createPoolFromEnvironment(refs);await assert.rejects(createMysqlStore({pool:second}),{code:'writer_busy'});await second.end();
  // Hold the first registration COMMIT while a second registration is in flight.
  // The second must not become visible/claimable before the first commits.
@@ -61,7 +62,8 @@ test('real isolated MySQL: migrations, atomic inbox/jobs, fencing, outbox, sessi
  const key={connectionId:'c',conversationId:'chat',agentId:'codex'};await store.setSession({...key,expectedGeneration:0,nativeThreadId:'thread'});await store.resetSession({...key,expectedGeneration:1});await assert.rejects(store.setSession({...key,expectedGeneration:1,nativeThreadId:'old'}),{code:'session_conflict'});
  await store.setCursor({connectionId:'c',key:'history',expectedVersion:0,value:{page:'a'}});await assert.rejects(store.setCursor({connectionId:'c',key:'history',expectedVersion:0,value:{page:'b'}}),{code:'cursor_conflict'});
  const runId=randomUUID();await store.appendRunEvent({runId,eventKey:'1',type:'delta',payload:{text:'synthetic'}});assert.equal((await store.readRunEvents({runId})).length,1);
- assert.equal((await store.readPassiveContext(input)).length,1);await store.consumePassiveContext({...input,runId,throughSequence:event.sequence});assert.equal((await store.readPassiveContext(input)).length,0);
+ const contextWindow={...input,fromOccurredAt:0,throughOccurredAt:Date.now(),limit:10};
+ assert.equal((await store.readPassiveContext(contextWindow)).length,1);await store.consumePassiveContext({...input,runId,sequences:[Number(event.sequence)]});assert.equal((await store.readPassiveContext(contextWindow)).length,0);
  const hookEvent=await store.acceptInbound({...input,eventKey:'event2'});
  const [hook1]=await store.claimJobs({kind:'hook',owner:'one',leaseMs:1000});assert.equal(hook1.id,event.hookJobIds[0]);assert.deepEqual(await store.claimJobs({kind:'hook',owner:'two',leaseMs:1000}),[]);
  await store.finishJobWithOutbox({id:hook1.id,leaseToken:hook1.leaseToken});const [hook2]=await store.claimJobs({kind:'hook',owner:'one',leaseMs:1000});assert.equal(hook2.id,hookEvent.hookJobIds[0]);
@@ -76,7 +78,7 @@ test('real isolated MySQL: migrations, atomic inbox/jobs, fencing, outbox, sessi
  const lostCommitPool={async getConnection(){const c=await pool.getConnection();const original=c.commit.bind(c);c.commit=async()=>{await original();throw new Error('synthetic lost response');};return c;}};
  await assert.rejects(withConnection(lostCommitPool,c=>c.execute('INSERT INTO bridge_cursors (connection_id,cursor_key,version,value,updated_at) VALUES (?,?,1,?,?)',['fault','commit',JSON.stringify({ok:true}),clock]),{transaction:true}),{code:'commit_unknown'});
  assert.deepEqual((await store.getCursor({connectionId:'fault',key:'commit'})).value,{ok:true});
- await store.excludeMessage({connectionId:'c',messageId:'future'});await store.acceptInbound({...input,eventKey:'future',messageId:'future',agentJob:null,hooks:[]});assert.equal((await store.readPassiveContext(input)).some(row=>row.messageId==='future'),false);
+ await store.excludeMessage({connectionId:'c',messageId:'future'});await store.acceptInbound({...input,eventKey:'future',messageId:'future',agentJob:null,hooks:[]});assert.equal((await store.readPassiveContext(contextWindow)).some(row=>row.messageId==='future'),false);
  const unknownJob=await store.enqueueJob({kind:'agent',connectionId:'c',conversationId:'unknown',idempotencyKey:'unknown',payload:{}});const [unknownClaim]=await store.claimJobs({kind:'agent',owner:'one',leaseMs:1000});assert.equal(unknownClaim.id,unknownJob.id);await store.beginAgentAttempt({id:unknownClaim.id,leaseToken:unknownClaim.leaseToken,agentId:'codex'});await store.holdAgentAttempt({id:unknownClaim.id,leaseToken:unknownClaim.leaseToken,errorCode:'rpc_timeout'});assert.equal((await store.getJob({id:unknownClaim.id})).status,'unknown');assert.deepEqual(await store.claimJobs({kind:'agent',owner:'other',leaseMs:1000}),[]);
  const start=Date.now();await assert.rejects(withConnection(pool,c=>c.query('SELECT SLEEP(5)'),{timeoutMs:50}),{code:'store_timeout'});assert.ok(Date.now()-start<1000);await assertSchemaCurrent(pool);
  const backlog=Array.from({length:105},(_,i)=>[randomUUID(),'batch','chat',`expired-${i}`,'reaction','0'.repeat(64),'{}',randomUUID(),'running',clock-1,clock-1,clock-1,clock,clock]);
@@ -87,5 +89,5 @@ test('real isolated MySQL: migrations, atomic inbox/jobs, fencing, outbox, sessi
  const [[thread]]=await pool.query('SELECT PROCESSLIST_ID AS id FROM performance_schema.threads WHERE THREAD_ID=?',[lock.owner]);
  await pool.query(`KILL CONNECTION ${Number(thread.id)}`);
  await new Promise(r=>setTimeout(r,20));await assert.rejects(store.enqueueJob({kind:'agent',connectionId:'c',conversationId:'x',idempotencyKey:'after-lock-loss',payload:{}}),{code:'writer_lock_lost'});
- }finally{await store.close();}
+ }finally{if(store)await store.close();else await pool.end();}
 });

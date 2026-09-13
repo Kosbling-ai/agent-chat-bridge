@@ -28,9 +28,16 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
   let retirementAt = 0, retirementRunning = false;
   const active = new Set();
   const conversationGuard = createConversationGuard();
-  const guardKey = row => JSON.stringify([row.connectionId ?? connectionId, row.conversationId]);
+  const guardKey = row => JSON.stringify(row.executionScope
+    ? [row.connectionId ?? connectionId, row.conversationId, row.executionScope]
+    : [row.connectionId ?? connectionId, row.conversationId]);
   const stopController = new AbortController();
-  const scope = conversationId => ({ connectionId, conversationId });
+  const scope = (conversationId, executionScope = '') => ({ connectionId, conversationId, executionScope });
+  const outputPolicy = (job, payload) => {
+    const conversationType = payload.event?.conversationType ?? payload.conversationType;
+    const groupOutputAllowed = conversationType === 'group' && (config.feishu.outboundGroupChatIds ?? []).includes(job.conversationId);
+    return { conversationType, groupOutputAllowed, enabled: conversationType === 'p2p' || groupOutputAllowed };
+  };
   const recover = workspace ? createRecoveryHandler({ store, codex, workspace, connectionId, log }) : null;
   const rotate = workspace ? createSessionRotation({ store, codex, workspace, connectionId, config: config.codex ?? {}, log }) : null;
   const retireResources = media || outbound ? createResourceRetirement({ store, media, outbound, guard: conversationGuard, connectionId, log, stopped: () => stopping }) : null;
@@ -95,11 +102,12 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     }
     let text = await durableFinalAnswer(job, attempt, turn);
     const payload = parse(job.payload);
-    const artifactScope = { ...scope(job.conversationId), runId: job.id };
+    const artifactScope = { ...scope(job.conversationId,job.executionScope), runId: job.id };
+    const policy = outputPolicy(job,payload);
     let output;
-    if (outbound && payload.event?.conversationType === 'p2p') {
+    if (outbound && policy.enabled) {
       const native = await store.getAgentAttempt({ id: job.id });
-      output = await outbound.prepare({ ...artifactScope, conversationType: 'p2p', sinceMs: Number(native.createdAt) });
+      output = await outbound.prepare({ ...artifactScope, conversationType: policy.conversationType, groupOutputAllowed: policy.groupOutputAllowed, sinceMs: Number(native.createdAt) });
       if (output.failures.length || output.omitted) text += `\n\n附件处理提示：${output.failures.length} 个文件准备失败，${output.omitted} 个文件超过单次发送数量上限。`;
     }
     const outbox = splitReplyCards(text).map((content, index) => ({
@@ -133,7 +141,8 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         }
       }
       const payload = parse(job.payload);
-      const outboxDir = outbound && payload.event?.conversationType === 'p2p' ? await outbound.directory({ ...scope(job.conversationId), runId: job.id }) : undefined;
+      const policy = outputPolicy(job,payload);
+      const outboxDir = outbound && policy.enabled ? await outbound.directory({ ...scope(job.conversationId,job.executionScope), runId: job.id }) : undefined;
       let prepared;
       if (media && payload.event && !await store.getAgentAttempt({ id: job.id })) {
         prepared = await media.prepare(payload.event, { runId: job.id, signal: stopController.signal });
@@ -158,9 +167,12 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         log(rejected === 'failed' ? 'error' : 'warning', 'agent_run', 'rejected', { code: `input_${rejected}` });
         return;
       }
-      if (steer && await steer(job, buildConversationPrompt({ event: payload.event,
+      const promptText = payload.event ? buildConversationPrompt({ event: payload.event,
         text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text,
-        newThread: false, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }))) return;
+        newThread: false, group: config.routing.groups.find(group => group.conversationId === job.conversationId) })
+        : [`【系统任务】`, payload.executionNamespace ? `任务命名空间：${payload.executionNamespace}` : '', `投递 chat_id：${job.conversationId}`,
+          outboxDir ? `回发文件目录：${outboxDir}` : '', payload.text].filter(Boolean).join('\n');
+      if (steer && await steer(job, promptText)) return;
       attempt = await store.beginAgentAttempt({ id: job.id, leaseToken: job.leaseToken, agentId: 'codex' });
       if (attempt.recoveryRequired) {
         if (!attempt.nativeThreadId || !attempt.nativeTurnId) { await hold(job, 'agent_admission_unknown'); return; }
@@ -179,15 +191,18 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         if (!thread.thread?.id) throw Object.assign(new Error('invalid_thread_result'), { outcome: 'unknown' });
         attempt.nativeThreadId = thread.thread.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId });
-        const context = await store.readPassiveContext({ ...scope(job.conversationId), limit: 100 });
+        const throughOccurredAt = Number(payload.event?.occurredAt ?? job.createdAt);
+        const context = job.executionScope ? [] : await store.readPassiveContext({ ...scope(job.conversationId,job.executionScope),
+          fromOccurredAt: Math.max(0,throughOccurredAt-2*60*60*1000),throughOccurredAt,
+          excludeMessageId: payload.messageId,limit:10 });
         const contextEntries = context.map(item => { const event = parse(item.payload); return { event, text: extractMessageText(event) }; }).filter(item => item.text);
-        const inputText = buildConversationPrompt({ event: payload.event, text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: contextEntries, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) });
+        const inputText = payload.event ? buildConversationPrompt({ event: payload.event, text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: contextEntries, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }) : promptText;
         rpcPhase = 'turn_admission';
         const result = await codex.startTurn({ threadId: attempt.nativeThreadId, input: [{ type: 'text', text: inputText }], clientUserMessageId: job.id });
         if (!result.turn?.id) throw Object.assign(new Error('invalid_turn_result'), { outcome: 'unknown' });
         attempt.nativeTurnId = result.turn.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId, nativeTurnId: attempt.nativeTurnId });
-        if (context.length) await store.consumePassiveContext({ ...scope(job.conversationId), runId: job.id, throughSequence: context.at(-1).sequence });
+        if (context.length) await store.consumePassiveContext({ ...scope(job.conversationId,job.executionScope), runId: job.id, sequences: context.map(item=>Number(item.sequence)) });
       }
       rpcPhase = 'observe_turn';
       const turn = await awaitTurn(job, attempt, attempt.nativeTurnId);
@@ -259,10 +274,10 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
           await conversationGuard.cleanup(guardKey(row), async () => {
             // Local ownership closes check-to-filesystem races. Persisted native
             // and guidance facts protect execution left active before restart.
-            const activity = await store.getConversationActivity({ connectionId: row.connectionId, conversationId: row.conversationId, agentId: 'codex' });
+            const activity = await store.getConversationActivity({ connectionId: row.connectionId, conversationId: row.conversationId, executionScope: row.executionScope ?? '', agentId: 'codex' });
             if (activity.activeRunId || activity.unresolvedGuidance) return;
             await outbound.cleanup({ ...parse(row.payload), confirmedSent: true });
-            await store.completeOutboxCleanup({ id: row.id, connectionId: row.connectionId, conversationId: row.conversationId });
+            await store.completeOutboxCleanup({ id: row.id, connectionId: row.connectionId, conversationId: row.conversationId, executionScope: row.executionScope ?? '' });
             log('info', 'artifact_cleanup', 'succeeded');
           });
         } catch { log('warning', 'artifact_cleanup', 'pending', { code: 'artifact_cleanup_pending' }); }

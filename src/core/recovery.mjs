@@ -11,13 +11,13 @@ export function createRecoveryHandler({ store, codex, workspace, connectionId, l
     try {
       if (action.action === 'abandon_guidance_verified') {
         const guidance = await store.getSteerAttempt({ id: action.runId });
-        if (!guidance || guidance.connectionId !== connectionId || guidance.conversationId !== action.conversationId
+        if (!guidance || guidance.connectionId !== connectionId || guidance.conversationId !== action.conversationId || guidance.executionScope !== action.executionScope
           || guidance.status !== 'unknown' || String(guidance.generation) !== String(action.expectedGeneration)) throw new Rejected('recovery_conflict');
         // The administrator cancels only this guidance job's bookkeeping.
         // Its unknown provider fact and parent execution remain untouched.
       } else {
         const attempt = await store.getAgentAttempt({ id: action.runId });
-        if (!attempt || attempt.connectionId !== connectionId || attempt.conversationId !== action.conversationId
+        if (!attempt || attempt.connectionId !== connectionId || attempt.conversationId !== action.conversationId || attempt.executionScope !== action.executionScope
           || attempt.status !== 'unknown' || String(attempt.generation) !== String(action.expectedGeneration)) throw new Rejected('recovery_conflict');
         const threadId = action.action === 'adopt_turn' ? action.nativeThreadId : attempt.nativeThreadId;
         const turnId = action.action === 'adopt_turn' ? action.nativeTurnId : attempt.nativeTurnId;

@@ -7,7 +7,7 @@ export function createSessionRotation({ store, codex, connectionId, workspace, c
   log = safeObserver(log);
   return async function prepare(job) {
     if (await store.getAgentAttempt({ id: job.id })) return;
-    const scope = { connectionId, conversationId: job.conversationId, agentId: 'codex' };
+    const scope = { connectionId, conversationId: job.conversationId, executionScope: job.executionScope ?? '', agentId: 'codex' };
     const session = await store.getSession(scope);
     if (!session?.nativeThreadId || session.activeRunId) return;
     let rulesMtimeMs = 0;

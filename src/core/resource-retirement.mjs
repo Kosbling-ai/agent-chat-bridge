@@ -12,7 +12,9 @@ export function createResourceRetirement({ store, media, outbound, guard, connec
       const page = await store.listRetirableResources({ connectionId, kind, afterRunId: cursors[kind], limit: 25 });
       for (const row of page.items) {
         if (stopped()) break;
-        await guard.cleanup(JSON.stringify([connectionId, row.conversationId]), async () => {
+        await guard.cleanup(JSON.stringify(row.executionScope
+          ? [connectionId, row.conversationId, row.executionScope]
+          : [connectionId, row.conversationId]), async () => {
           // The seal transaction rechecks native/guidance occupancy, including
           // replay of an existing seal. Listed eligibility is never permission.
           if (stopped() || !row[`${kind}Retirable`] || (kind === 'input' ? !media : !outbound)) return;
@@ -23,7 +25,7 @@ export function createResourceRetirement({ store, media, outbound, guard, connec
             log('info', 'resource_retirement', 'started', { code: `${kind}_retirement` });
             if (kind === 'input') await media.release(row.runId);
             else {
-              const result = await outbound.releaseRun({ connectionId, conversationId: row.conversationId, runId: row.runId });
+              const result = await outbound.releaseRun({ connectionId, conversationId: row.conversationId, executionScope: row.executionScope ?? '', runId: row.runId });
               if (!result.retired) {
                 log('info', 'resource_retirement', 'retained', { code: 'output_source_claim_retained', durationMs: Date.now() - started });
                 return;

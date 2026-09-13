@@ -7,13 +7,13 @@ export function recoveryOperations({ read, write, now, hash, decode, claimThread
     if (typeof value !== 'string' || !value.length || value.length > max) throw new StoreError('invalid_recovery');
     return value;
   }
-  const columns = `id,run_id,connection_id,conversation_id,caller_id,action,expected_generation,
+  const columns = `id,run_id,connection_id,conversation_id,execution_scope,caller_id,action,expected_generation,
     native_thread_id,native_turn_id,evidence,status,lease_token,lease_expires_at,error_code,created_at`;
   async function target(c, runId, generation, action) {
     if (action === 'abandon_guidance_verified') {
       // Serialize against steering settlement, but never lock or mutate its parent.
       const [[job]] = await c.execute('SELECT status FROM bridge_jobs WHERE id=? FOR UPDATE', [runId]);
-      const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,agent_id,generation,status
+      const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,execution_scope,agent_id,generation,status
         FROM bridge_steering WHERE guidance_job_id=? ORDER BY sequence DESC LIMIT 1 FOR UPDATE`, [runId]);
       if (!job || job.status !== 'unknown' || !attempt || attempt.status !== 'unknown'
           || String(attempt.generation) !== String(generation)) throw new StoreError('recovery_conflict');
@@ -21,14 +21,14 @@ export function recoveryOperations({ read, write, now, hash, decode, claimThread
     }
     // Same lock order as execution: job, attempt, then session.
     const [[job]] = await c.execute('SELECT status FROM bridge_jobs WHERE id=? FOR UPDATE', [runId]);
-    const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,agent_id,generation,
+    const [[attempt]] = await c.execute(`SELECT connection_id,conversation_id,execution_scope,agent_id,generation,
       native_thread_id,native_turn_id,created_at FROM bridge_attempts WHERE job_id=? FOR UPDATE`, [runId]);
     if (!job || !attempt || job.status !== 'unknown' || String(attempt.generation) !== String(generation)) {
       throw new StoreError('recovery_conflict');
     }
-    const key = [attempt.connection_id, attempt.conversation_id, attempt.agent_id];
+    const key = [attempt.connection_id, attempt.conversation_id, attempt.execution_scope, attempt.agent_id];
     const [[session]] = await c.execute(`SELECT generation,active_run_id FROM bridge_sessions
-      WHERE connection_id=? AND conversation_id=? AND agent_id=? FOR UPDATE`, key);
+      WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? FOR UPDATE`, key);
     if (!session || String(session.generation) !== String(generation) || session.active_run_id !== runId) {
       throw new StoreError('recovery_conflict');
     }
@@ -38,7 +38,7 @@ export function recoveryOperations({ read, write, now, hash, decode, claimThread
     getAgentAttempt({ id }) {
       field(id, 36);
       return read(async (c) => {
-        const [[row]] = await c.execute(`SELECT a.job_id AS run_id,a.connection_id,a.conversation_id,
+        const [[row]] = await c.execute(`SELECT a.job_id AS run_id,a.connection_id,a.conversation_id,a.execution_scope,
           a.agent_id,a.generation,a.native_thread_id,a.native_turn_id,a.created_at,j.status
           FROM bridge_attempts a JOIN bridge_jobs j ON j.id=a.job_id WHERE a.job_id=?`, [id]);
         return decode(row) ?? null;
@@ -75,8 +75,8 @@ export function recoveryOperations({ read, write, now, hash, decode, claimThread
             WHERE connection_id=? AND native_thread_id=? FOR UPDATE`, [attempt.connection_id,threadId]);
           if (owner?.resource_retired_at != null) throw new StoreError('resource_retired');
         }
-        await c.execute('UPDATE bridge_recoveries SET connection_id=?,conversation_id=? WHERE id=?', [
-          attempt.connection_id, attempt.conversation_id, id,
+        await c.execute('UPDATE bridge_recoveries SET connection_id=?,conversation_id=?,execution_scope=? WHERE id=?', [
+          attempt.connection_id, attempt.conversation_id, attempt.execution_scope, id,
         ]);
         return { id, duplicate: false };
       });
@@ -133,12 +133,12 @@ export function recoveryOperations({ read, write, now, hash, decode, claimThread
             await c.execute('UPDATE bridge_attempts SET native_thread_id=?,native_turn_id=? WHERE job_id=?', [verified.threadId, verified.turnId, row.run_id]);
             await c.execute(`UPDATE bridge_sessions SET native_thread_id=?,updated_at=?,
               last_message_at=GREATEST(COALESCE(last_message_at,0),?)
-              WHERE connection_id=? AND conversation_id=? AND agent_id=?`, [verified.threadId, now(), attempt.created_at, ...key]);
+              WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=?`, [verified.threadId, now(), attempt.created_at, ...key]);
             await c.execute(`UPDATE bridge_jobs SET status='pending',next_attempt_at=?,lease_token=NULL,
               lease_owner=NULL,lease_expires_at=NULL,updated_at=? WHERE id=?`, [now(), now(), row.run_id]);
           } else {
             await c.execute(`UPDATE bridge_sessions SET generation=generation+1,active_run_id=NULL,
-              native_thread_id=NULL,updated_at=? WHERE connection_id=? AND conversation_id=? AND agent_id=?`, [now(), ...key]);
+              native_thread_id=NULL,updated_at=? WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=?`, [now(), ...key]);
             await c.execute(`UPDATE bridge_jobs SET status='cancelled',lease_token=NULL,lease_owner=NULL,
               lease_expires_at=NULL,updated_at=? WHERE id=?`, [now(), row.run_id]);
           }
@@ -151,7 +151,7 @@ export function recoveryOperations({ read, write, now, hash, decode, claimThread
     getRecovery({ id }) {
       field(id, 36);
       return read(async (c) => {
-        const [[row]] = await c.execute(`SELECT id,run_id,connection_id,conversation_id,status,action,error_code,
+        const [[row]] = await c.execute(`SELECT id,run_id,connection_id,conversation_id,execution_scope,status,action,error_code,
           created_at,updated_at FROM bridge_recoveries WHERE id=?`, [id]);
         return decode(row) ?? null;
       });

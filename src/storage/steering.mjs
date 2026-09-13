@@ -5,11 +5,11 @@ export function steeringOperations({read,write,now,hash,decode}) {
     if(typeof value!=='string'||!value.length||value.length>max) throw new StoreError('invalid_steer');
     return value;
   }
-  const columns=`guidance_job_id,target_run_id,connection_id,conversation_id,agent_id,generation,
+  const columns=`guidance_job_id,target_run_id,connection_id,conversation_id,execution_scope,agent_id,generation,
     native_thread_id,native_turn_id,client_message_id,status,error_code,created_at`;
   async function lockJob(c,input) {
     field(input.id,36);field(input.leaseToken,36);
-    const [[job]]=await c.execute(`SELECT id,kind,connection_id,conversation_id,status,lease_token,lease_expires_at
+    const [[job]]=await c.execute(`SELECT id,kind,connection_id,conversation_id,execution_scope,status,lease_token,lease_expires_at
       FROM bridge_jobs WHERE id=? FOR UPDATE`,[input.id]);
     return job;
   }
@@ -24,12 +24,12 @@ export function steeringOperations({read,write,now,hash,decode}) {
   async function lockParent(c,targetRunId) {
     // Parent job serializes execution settlement and all of its guidance writes.
     const [[parent]]=await c.execute('SELECT status FROM bridge_jobs WHERE id=? FOR UPDATE',[targetRunId]);
-    const [[attempt]]=await c.execute(`SELECT connection_id,conversation_id,agent_id,generation,native_thread_id,native_turn_id
+    const [[attempt]]=await c.execute(`SELECT connection_id,conversation_id,execution_scope,agent_id,generation,native_thread_id,native_turn_id
       FROM bridge_attempts WHERE job_id=? FOR UPDATE`,[targetRunId]);
     if(!attempt)return {parent};
-    const key=[attempt.connection_id,attempt.conversation_id,attempt.agent_id];
+    const key=[attempt.connection_id,attempt.conversation_id,attempt.execution_scope,attempt.agent_id];
     const [[session]]=await c.execute(`SELECT generation,native_thread_id,active_run_id FROM bridge_sessions
-      WHERE connection_id=? AND conversation_id=? AND agent_id=? FOR UPDATE`,key);
+      WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? FOR UPDATE`,key);
     return {parent,attempt,session,key};
   }
   return {
@@ -43,12 +43,12 @@ export function steeringOperations({read,write,now,hash,decode}) {
           WHERE guidance_job_id=? ORDER BY sequence DESC LIMIT 1`,[input.id]);
         if(previous&&['intent','unknown'].includes(previous.status))return admission(previous,'recovery_required');
         const [[snapshot]]=await c.execute(`SELECT active_run_id FROM bridge_sessions
-          WHERE connection_id=? AND conversation_id=? AND agent_id=?`,[job.connection_id,job.conversation_id,input.agentId]);
+          WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=?`,[job.connection_id,job.conversation_id,job.execution_scope,input.agentId]);
         if(!snapshot?.active_run_id||snapshot.active_run_id===job.id)return {kind:'inactive'};
         const targetRunId=snapshot.active_run_id;
         const {parent,attempt,session}=await lockParent(c,targetRunId);
         if(!parent||!['running','pending'].includes(parent.status)||!attempt||!session
-            ||attempt.connection_id!==job.connection_id||attempt.conversation_id!==job.conversation_id
+            ||attempt.connection_id!==job.connection_id||attempt.conversation_id!==job.conversation_id||attempt.execution_scope!==job.execution_scope
             ||attempt.agent_id!==input.agentId||!attempt.native_thread_id||!attempt.native_turn_id
             ||session.active_run_id!==targetRunId||String(session.generation)!==String(attempt.generation)
             ||session.native_thread_id!==attempt.native_thread_id)return {kind:'inactive'};
@@ -59,12 +59,12 @@ export function steeringOperations({read,write,now,hash,decode}) {
           WHERE target_run_id=? AND status IN ('intent','unknown') ORDER BY sequence LIMIT 1 FOR UPDATE`,[targetRunId]);
         if(unresolved)return {kind:'inactive'};
         const row={guidance_job_id:job.id,target_run_id:targetRunId,connection_id:job.connection_id,
-          conversation_id:job.conversation_id,agent_id:input.agentId,generation:attempt.generation,
+          conversation_id:job.conversation_id,execution_scope:job.execution_scope,agent_id:input.agentId,generation:attempt.generation,
           native_thread_id:attempt.native_thread_id,native_turn_id:attempt.native_turn_id,client_message_id:job.id};
         await c.execute(`INSERT INTO bridge_steering
-          (guidance_job_id,target_run_id,connection_id,conversation_id,agent_id,generation,
+          (guidance_job_id,target_run_id,connection_id,conversation_id,execution_scope,agent_id,generation,
            native_thread_id,native_turn_id,client_message_id,created_at,updated_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?)`,[job.id,targetRunId,job.connection_id,job.conversation_id,
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,[job.id,targetRunId,job.connection_id,job.conversation_id,job.execution_scope,
           input.agentId,attempt.generation,attempt.native_thread_id,attempt.native_turn_id,job.id,now(),now()]);
         return admission(row,'new');
       });
@@ -100,8 +100,8 @@ export function steeringOperations({read,write,now,hash,decode}) {
           // An acknowledged steer remains a fact even if the parent just finished.
           // Never refresh a replacement generation or move activity backwards.
           await c.execute(`UPDATE bridge_sessions SET last_message_at=GREATEST(COALESCE(last_message_at,0),?)
-            WHERE connection_id=? AND conversation_id=? AND agent_id=? AND generation=? AND native_thread_id=?`,[
-            row.created_at,row.connection_id,row.conversation_id,row.agent_id,row.generation,row.native_thread_id,
+            WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? AND generation=? AND native_thread_id=?`,[
+            row.created_at,row.connection_id,row.conversation_id,row.execution_scope,row.agent_id,row.generation,row.native_thread_id,
           ]);
         }
         return {status:input.outcome};

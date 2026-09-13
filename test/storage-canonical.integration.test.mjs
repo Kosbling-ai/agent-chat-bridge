@@ -20,7 +20,7 @@ test('real MySQL canonical receipt wins across live/history while recalls and kn
     const [[ledger]]=await pool.query("SELECT COUNT(*) AS n FROM bridge_inbox WHERE connection_id='c'");assert.equal(Number(ledger.n),2);
     const recall=await store.acceptInbound({...input('recall'),eventType:'message.recalled',recalledMessageId:'message',agentJob:undefined,passiveContext:false});
     assert.equal(recall.firstReceipt,true);assert.equal(recall.duplicateCanonical,false);assert.equal(recall.agentJobId,null);assert.equal(recall.hookJobIds.length,1);
-    assert.deepEqual(await store.readPassiveContext({connectionId:'c',conversationId:'a'}),[]);
+    assert.deepEqual(await store.readPassiveContext({connectionId:'c',conversationId:'a',fromOccurredAt:0,throughOccurredAt:Date.now(),limit:10}),[]);
     // No platform event_id required: history's derived eventKey establishes first receipt.
     const historyFirst=await store.acceptInbound(input('derived:b:message','history_catchup','b'));
     assert.equal(historyFirst.firstReceipt,true);
