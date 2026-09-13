@@ -27,6 +27,8 @@ Core validates executable/workspace ownership and allowed environment names. The
 
 Options and defaults: `rpcTimeoutMs=10000`, `sinkTimeoutMs=10000`, `shutdownGraceMs=1000`, `maxFrameBytes=8388608`, `maxPendingRequests=128`, `maxQueuedNotifications=256`. `rpcTimeoutMs` is independent from the at-most-30000 ms durable callback and notification-drain budget, so increasing a provider deadline cannot silently extend ACK-critical persistence or shutdown. Frames, unfinished stdout frames, pending requests, notification count, and stdin write buffering are bounded. Provider stderr is drained without logging or storage. Logs contain only fixed operations/status/codes; logging failures cannot interrupt cleanup. Core supplies its standard module/component fields and error reporting.
 
+Those are direct-adapter compatibility defaults. The separate [child lifecycle](codex-lifecycle.md) supplies the predecessor-derived 120-second RPC, five-second close, and 60-second idle defaults for future D2 runtime integration without changing existing direct construction in D1.
+
 ## Operations
 
 All methods return the native RPC result. No method waits for a turn to complete.
