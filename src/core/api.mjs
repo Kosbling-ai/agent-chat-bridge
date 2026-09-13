@@ -54,6 +54,9 @@ export function createApi({ config, store, chat, tokens }) {
   function publicJob(row) {
     return { id: row.id, conversationId: row.conversationId, status: row.status, result: row.result, errorCode: row.errorCode ?? null, createdAt: row.createdAt, updatedAt: row.updatedAt };
   }
+  function publicFeedback(row) {
+    return row ? { status: row.desiredStatus, delivery: row.delivery, completion: row.completion, updatedAt: row.updatedAt } : null;
+  }
   return async function handle(request) {
     const client = authenticate(request.headers.authorization);
     const url = new URL(request.url, 'http://bridge.local');
@@ -77,7 +80,10 @@ export function createApi({ config, store, chat, tokens }) {
         const [attempt, steering] = await Promise.all([store.getAgentAttempt({ id: row.id }), store.getSteerAttempt({ id: row.id })]);
         return { status: 200, body: { attempt, steering } };
       }
-      return { status: 200, body: run[2] ? { events: await store.readRunEvents({ runId: row.id, ...pagination(url) }) } : publicJob(row) };
+      if (run[2]) return { status: 200, body: { events: await store.readRunEvents({ runId: row.id, ...pagination(url) }) } };
+      const feedback = store.getFeedback ? await store.getFeedback({ runId: row.id, connectionId,
+        conversationId: row.conversationId, executionScope: row.executionScope ?? '' }) : null;
+      return { status: 200, body: { ...publicJob(row), feedback: publicFeedback(feedback) } };
     }
     if (request.method === 'POST' && path === '/v1/recoveries') {
       if (!client.admin) throw new ApiError('forbidden', 403);

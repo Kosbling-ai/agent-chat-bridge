@@ -94,8 +94,8 @@ export async function startService({ config, configPath, env = process.env, log,
     const media = await factories.media({ chat, workspace: cwd, inboxDir: resolve(cwd, '.agent-chat-bridge/inbox'), maxTotalBytes: config.feishu.mediaBudgetBytes, log });
     const outbound = await factories.outbound({ chat, workspace: cwd, outboxDir: resolve(cwd, '.agent-chat-bridge/outbox'), spoolDir: resolve(cwd, '.agent-chat-bridge/outbound-spool'), maxTotalBytes: config.feishu.outputBudgetBytes, log });
     checkCancelled();
-    runtime = createRuntime({ config, store, codex, chat, media, outbound, workspace: cwd, hookTokens, log });
-    feishu = factories.feishu({ sdk: factories.sdk, wsClient: new factories.sdk.WSClient({ ...credentials, logger, httpInstance }), connectionId: config.feishu.connectionId, botOpenId: config.feishu.botOpenId, onEvent: runtime.ingest, log });
+    runtime = createRuntime({ config, store, codex, chat, media, outbound, workspace: cwd, appId: credentials.appId, hookTokens, log });
+    feishu = factories.feishu({ sdk: factories.sdk, wsClient: new factories.sdk.WSClient({ ...credentials, logger, httpInstance }), connectionId: config.feishu.connectionId, botOpenId: config.feishu.botOpenId, onEvent: runtime.ingest, onCardAction: runtime.handleCardAction, log });
     const api = createApi({ config, store, chat, tokens });
     await Promise.race([codex.start(), cancelled]);
     checkCancelled();

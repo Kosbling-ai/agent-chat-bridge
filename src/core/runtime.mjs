@@ -12,12 +12,14 @@ import { createConversationGuard } from './conversation-guard.mjs';
 import { admitThread } from './thread-admission.mjs';
 import { createResourceRetirement } from './resource-retirement.mjs';
 import { observeNativeTurn, isTerminalTurn } from './observe-turn.mjs';
+import { createExecutionFeedback } from './execution-feedback.mjs';
+import { createControlledStop } from './controlled-stop.mjs';
 
 const parse = value => typeof value === 'string' ? JSON.parse(value) : value;
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const nativeIds = ({ params = {} }) => ({ nativeThreadId: params.threadId ?? params.thread?.id, nativeTurnId: params.turnId ?? params.turn?.id });
 
-export function createRuntime({ config, store, codex, chat, media, outbound, workspace, hookTokens = {}, fetchImpl = fetch, log = () => {} }) {
+export function createRuntime({ config, store, codex, chat, media, outbound, workspace, appId = '', hookTokens = {}, fetchImpl = fetch, log = () => {} }) {
   log = safeObserver(log);
   const connectionId = config.feishu.connectionId;
   const owner = randomUUID();
@@ -26,6 +28,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
   let worker;
   let cleanupAt = 0, cleanupRunning = false, cleanupCursor;
   let retirementAt = 0, retirementRunning = false;
+  let feedbackAt = 0, feedbackRunning = false;
   const active = new Set();
   const conversationGuard = createConversationGuard();
   const guardKey = row => JSON.stringify([row.connectionId ?? connectionId, row.conversationId]);
@@ -35,6 +38,8 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
   const rotate = workspace ? createSessionRotation({ store, codex, workspace, connectionId, config: config.codex ?? {}, log }) : null;
   const retireResources = media || outbound ? createResourceRetirement({ store, media, outbound, guard: conversationGuard, connectionId, log, stopped: () => stopping }) : null;
   const steer = createSteeringHandler({ store, codex, log, enabled: config.codex?.steering !== false });
+  const feedback = store.ensureFeedback && appId ? createExecutionFeedback({ store, connectionId, appId, log }) : null;
+  const controlledStop = store.registerStopIntent && appId ? createControlledStop({ store, codex, config, connectionId, appId, log }) : null;
   function fault(code) { healthy = false; log('error', 'core', 'failed', { code }); }
   async function ingest(event, context = {}) {
     if (stopping || context.signal?.aborted) throw new Error('ingress_stopped');
@@ -57,6 +62,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     const agentJob = triggered ? { payload: { text: typeof text === 'string' ? text : '', unsupported: !(typeof text === 'string' && text.trim()), messageId: event.messageId, source: 'chat', event } } : undefined;
     const hooks = config.hooks.filter(hook => hook.conversationIds.includes(event.conversationId) && !event.isSelf && !event.isApp).map(hook => ({ hookId: hook.id, payload: event }));
     const result = await store.acceptInbound({ ...scope(event.conversationId), source: event.source, conversationType: event.conversationType, eventKey: event.eventKey, eventType: event.type, messageId: event.messageId, ...(event.type === 'message.recalled' ? { recalledMessageId: event.messageId } : {}), revision: event.revision, occurredAt: event.occurredAt, payload: event, semanticPayload: feishuEventIdentity(event), policyVersion: config.routing.version, passiveContext: Boolean(allowed && !triggered && group?.passiveContext && event.type === 'message.received'), agentJob, hooks });
+    if (feedback && result.agentJobId) await feedback.ensure({ id: result.agentJobId, ...scope(event.conversationId), executionScope: '', payload: agentJob?.payload });
     return result;
   }
   async function notification(message) {
@@ -90,6 +96,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
   }
   async function finish(job, turn, attempt) {
     if (turn.status !== 'completed') {
+      if (feedback) await feedback.prepareTerminal(job, attempt, turn.status === 'interrupted' ? '本次执行已停止。' : '本次执行失败，请稍后重试。', turn.status === 'interrupted' ? 'interrupted' : 'failed');
       await store.retryJob({ id: job.id, leaseToken: job.leaseToken, terminal: true, errorCode: 'agent_turn_failed' });
       return;
     }
@@ -102,13 +109,18 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
       output = await outbound.prepare({ ...artifactScope, conversationType: 'p2p', sinceMs: Number(native.createdAt) });
       if (output.failures.length || output.omitted) text += `\n\n附件处理提示：${output.failures.length} 个文件准备失败，${output.omitted} 个文件超过单次发送数量上限。`;
     }
-    const outbox = splitReplyCards(text).map((content, index) => ({
+    const terminalFeedback = feedback ? await feedback.prepareTerminal(job, attempt, text, 'completed') : null;
+    if (terminalFeedback?.pending) {
+      await store.retryJob({ id: job.id, leaseToken: job.leaseToken, errorCode: 'feedback_final_pending', nextAttemptAt: Date.now() + 1000 });
+      return;
+    }
+    const outbox = terminalFeedback?.enabled ? [] : splitReplyCards(text).map((content, index) => ({
       idempotencyKey: `run:${job.id}:final-card:${index}`,
       kind: payload.messageId ? 'reply' : 'create',
       payload: { kind: 'interactive', content, ...(payload.messageId ? { messageId: payload.messageId } : {}) },
     }));
     for (const artifact of output?.artifacts ?? []) for (const effect of ['upload', 'send']) outbox.push({ idempotencyKey: `run:${job.id}:artifact:${artifact.ref.artifactId}:${effect}`, kind: `artifact_${effect}`, payload: { scope: artifactScope, ref: artifact.ref } });
-    await store.finishJobWithOutbox({ id: job.id, leaseToken: job.leaseToken, result: { nativeTurnId: turn.id, status: turn.status,
+    await store.finishJobWithOutbox({ id: job.id, leaseToken: job.leaseToken, ...(terminalFeedback?.predecessorId ? { predecessorId: terminalFeedback.predecessorId } : {}), result: { nativeTurnId: turn.id, status: turn.status,
       ...(output ? { artifactCount: output.artifacts.length, artifactFailures: output.failures, artifactOmitted: output.omitted } : {}) }, outbox });
     if (output?.failures.length) log('error', 'artifact_prepare', 'failed', { code: 'artifact_prepare_partial_failure' });
     log('info', 'agent_run', 'succeeded');
@@ -117,6 +129,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     log('info', 'agent_run', 'started');
     let attempt, rpcPhase;
     try {
+      if (feedback) await feedback.ensure(job);
       const previousGuidance = await store.getSteerAttempt({ id: job.id });
       if (['intent', 'unknown'].includes(previousGuidance?.status)) {
         // This input may already be inside a native turn. No preparation failure
@@ -146,13 +159,19 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
       const rejected = prepared && prepared.status !== 'ready' ? prepared.status : (!prepared && payload.unsupported && !media ? 'unsupported' : null);
       if (rejected) {
         const reply = prepared?.replyText ?? (rejected === 'failed' ? '图片准备失败，这条消息尚未交给 Agent，请重试或改用文字。' : '这条消息的附件类型暂不支持，尚未交给 Agent，请改用文字或图片。');
-        const outbox = rejected === 'ignored' ? [] : splitReplyCards(reply, rejected === 'failed' ? 'failed' : 'rejected').map((content, index) => ({
+        const terminalFeedback = feedback && rejected !== 'ignored' ? await feedback.prepareTerminal(job, null, reply, rejected === 'failed' ? 'failed' : 'completed') : null;
+        if (terminalFeedback?.pending) {
+          await store.retryJob({ id: job.id, leaseToken: job.leaseToken, errorCode: 'feedback_final_pending', nextAttemptAt: Date.now() + 1000 });
+          return;
+        }
+        const outbox = rejected === 'ignored' || terminalFeedback?.enabled ? [] : splitReplyCards(reply, rejected === 'failed' ? 'failed' : 'rejected').map((content, index) => ({
           idempotencyKey: `run:${job.id}:input-status-card:${index}`,
           kind: payload.messageId ? 'reply' : 'create',
           payload: { ...(payload.messageId ? { messageId: payload.messageId } : {}), kind: 'interactive', content },
         }));
         await store.finishJobWithOutbox({
           id: job.id, leaseToken: job.leaseToken,
+          ...(terminalFeedback?.predecessorId ? { predecessorId: terminalFeedback.predecessorId } : {}),
           result: { status: `input_${rejected}`, ...(prepared?.reason ? { code: prepared.reason } : {}) }, outbox,
         });
         log(rejected === 'failed' ? 'error' : 'warning', 'agent_run', 'rejected', { code: `input_${rejected}` });
@@ -162,6 +181,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text,
         newThread: false, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }))) return;
       attempt = await store.beginAgentAttempt({ id: job.id, leaseToken: job.leaseToken, agentId: 'codex' });
+      if (feedback && attempt.nativeThreadId) await feedback.bind(job, attempt);
       if (attempt.recoveryRequired) {
         if (!attempt.nativeThreadId || !attempt.nativeTurnId) { await hold(job, 'agent_admission_unknown'); return; }
         rpcPhase = 'recovery_read';
@@ -179,6 +199,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         if (!thread.thread?.id) throw Object.assign(new Error('invalid_thread_result'), { outcome: 'unknown' });
         attempt.nativeThreadId = thread.thread.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId });
+        if (feedback) await feedback.bind(job, attempt);
         const context = await store.readPassiveContext({ ...scope(job.conversationId), limit: 100 });
         const contextEntries = context.map(item => { const event = parse(item.payload); return { event, text: extractMessageText(event) }; }).filter(item => item.text);
         const inputText = buildConversationPrompt({ event: payload.event, text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: contextEntries, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) });
@@ -187,6 +208,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         if (!result.turn?.id) throw Object.assign(new Error('invalid_turn_result'), { outcome: 'unknown' });
         attempt.nativeTurnId = result.turn.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId, nativeTurnId: attempt.nativeTurnId });
+        if (feedback) await feedback.bind(job, attempt);
         if (context.length) await store.consumePassiveContext({ ...scope(job.conversationId), runId: job.id, throughSequence: context.at(-1).sequence });
       }
       rpcPhase = 'observe_turn';
@@ -225,6 +247,14 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         if (effect?.predecessorStatus !== 'sent') throw Object.assign(new Error('artifact_predecessor_unconfirmed'), { outcome: 'failed' });
         result = await outbound.send({ ...payload, uploadResult: parse(effect.predecessorResult), uuid: row.platformUuid });
       }
+      else if (row.kind === 'feedback_create') {
+        result = await chat.sendMessage({ conversationId: row.conversationId, kind: payload.kind, content: payload.content, uuid: row.platformUuid });
+        if (!(result?.message_id || result?.messageId)) throw Object.assign(new Error('feedback_create_unconfirmed'), { outcome: 'unknown' });
+      }
+      else if (row.kind === 'feedback_patch') result = await chat.patchMessage({ cardMessageId: payload.cardMessageId, content: payload.content });
+      else if (row.kind === 'feedback_post') result = await chat.sendMessage({ conversationId: row.conversationId, kind: payload.kind, content: payload.content, uuid: row.platformUuid });
+      else if (row.kind === 'feedback_reaction_add') result = await chat.addReaction({ messageId: payload.messageId, emojiType: payload.emojiType });
+      else if (row.kind === 'feedback_reaction_remove') result = await chat.removeReaction({ messageId: payload.messageId, reactionId: payload.reactionId });
       else throw Object.assign(new Error('unsupported_delivery'), { outcome: 'failed' });
     } catch (error) {
       await settleDelivery(row, { status: error.outcome === 'failed' ? 'failed' : 'unknown', errorCode: 'chat_delivery_unconfirmed', nextAttemptAt: Date.now() + 5000 });
@@ -297,6 +327,13 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
             launch(retireResources().then(result => { if (result.hasMore) retirementAt = Date.now() + 1000; }).finally(() => { retirementRunning = false; }));
           }
           if (outbound && !cleanupRunning && Date.now() >= cleanupAt) { cleanupAt = Date.now() + 1000; launch(cleanupArtifacts()); }
+          if (feedback && !feedbackRunning && Date.now() >= feedbackAt) {
+            feedbackAt = Date.now() + 1000; feedbackRunning = true;
+            launch(feedback.poll().finally(() => { feedbackRunning = false; }));
+          }
+          if (controlledStop && codex.status().state === 'ready') for (const intent of await store.claimStopIntents({ owner, leaseMs, limit: 1 })) {
+            launch(conversationGuard.native(guardKey(intent), () => stopping ? undefined : controlledStop.execute(intent)));
+          }
           if (recover && codex.status().state === 'ready') for (const action of await store.claimRecoveries({ owner, leaseMs, limit: 1 })) launch(conversationGuard.native(guardKey(action), () => stopping ? undefined : recover(action)));
           if (codex.status().state === 'ready') for (const job of await store.claimJobs({ kind: 'agent', owner, leaseMs, limit: 1 })) launch(conversationGuard.native(guardKey(job), () => stopping ? undefined : execute(job)));
           for (const job of await store.claimJobs({ kind: 'hook', owner, leaseMs, limit: 1 })) launch(hook(job));
@@ -307,7 +344,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     }
   }
   return {
-    ingest, notification,
+    ingest, notification, handleCardAction: data => controlledStop ? controlledStop.handleCardAction(data) : {},
     onFault: async () => log('error', 'codex_connection', 'failed', { code: 'codex_connection_failed' }),
     status: () => ({ running: started && !stopping && healthy }),
     start() { if (started) throw new Error('runtime_already_started'); started = true; worker = loop(); },

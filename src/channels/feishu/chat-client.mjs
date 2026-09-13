@@ -68,6 +68,10 @@ export function createFeishuChatClient({ client, timeoutMs = 15000, maxMediaByte
       return call('message', 'reply', { path: { message_id: required(messageId) },
         data: { msg_type: kind, content: content(kind, body), uuid: uuid(effectId), reply_in_thread: replyInThread } }, true);
     },
+    patchMessage({ cardMessageId, content: body }) {
+      return call('message', 'patch', { path: { message_id: required(cardMessageId) },
+        data: { content: content('interactive', body) } }, true);
+    },
     getMessage({ messageId }) {
       return call('message', 'get', { path: { message_id: required(messageId) }, params: { user_id_type: 'open_id' } });
     },

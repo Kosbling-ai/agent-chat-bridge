@@ -17,7 +17,7 @@ export function probeFeishuConnection(wsClient) {
 // onEvent must commit inbox + routing atomically, enforce signal/deadline in
 // its storage operations, and deduplicate late/uncertain commits on redelivery.
 export function createFeishuAdapter({ sdk, wsClient, connectionId, botOpenId = '', onEvent,
-  deadlineMs = 2000, log = () => {}, reportError = () => {} }) {
+  onCardAction = async () => ({}), deadlineMs = 2000, log = () => {}, reportError = () => {} }) {
   if (!sdk?.EventDispatcher || !wsClient || typeof onEvent !== 'function' || !connectionId) {
     throw new Error('invalid_feishu_adapter_dependencies');
   }
@@ -71,7 +71,21 @@ export function createFeishuAdapter({ sdk, wsClient, connectionId, botOpenId = '
       active.delete(cancel);
     }
   }
+  async function cardAction(payload) {
+    const started = Date.now();
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => onCardAction(payload)),
+        new Promise(resolve => { timer = setTimeout(() => resolve({ toast: { type: 'error', content: '暂未登记停止，请稍后重试' } }), deadlineMs); }),
+      ]);
+    } catch {
+      observe('warning', 'retryable_failure', 'feishu_card_action_failed', Date.now() - started);
+      return { toast: { type: 'error', content: '暂未登记停止，请稍后重试' } };
+    } finally { clearTimeout(timer); }
+  }
   const dispatcher = new sdk.EventDispatcher({}).register({
+    'card.action.trigger': cardAction,
     [RECEIVE]: (data) => receive(RECEIVE, data),
     [RECALL]: (data) => receive(RECALL, data),
   });
@@ -97,5 +111,6 @@ export function createFeishuAdapter({ sdk, wsClient, connectionId, botOpenId = '
       return { state, activeReceives: active.size, connected: state === 'started' && probe.connected,
         connectionProbeSupported: probe.supported };
     },
+    cardAction,
   };
 }
