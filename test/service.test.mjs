@@ -22,6 +22,8 @@ const config = {
 test('runtime configuration is explicit and rejects scope/secret overrides', () => {
   assert.equal(validateConfig(config).feishu.connectionId, 'test');
   assert.equal(validateConfig(config).feishu.catchup, true);
+  assert.deepEqual(validateConfig(config).feishu.outboundGroupChatIds, []);
+  assert.deepEqual(validateConfig({ ...config, feishu: { ...config.feishu, outboundGroupChatIds: ['chat'] } }).feishu.outboundGroupChatIds, ['chat']);
   assert.equal(validateConfig({ ...config, feishu: { ...config.feishu, catchup: false } }).feishu.catchup, false);
   for (const invalid of [
     { ...config, codex: { ...config.codex, approvalPolicy: 'never' } },
@@ -78,6 +80,19 @@ test('run API accepts existing long cron prompts and caps UTF-8 bytes including 
   assert.equal((await api(request('\u0001'.repeat(64 * 1024)))).status, 202);
   await assert.rejects(api(request('中'.repeat(22000))), { status: 413, code: 'text_too_large' });
   assert.equal(accepted.length, 2);
+});
+test('run API derives caller-bound execution scopes while preserving real chat authorization and idempotency',async()=>{
+  const accepted=[];const token='synthetic-long-token-for-local-test';
+  const settings=validateConfig({...config,auth:{clients:[{...config.auth.clients[0],conversationIds:['chat','unknown']}]}});
+  const store={enqueueJob:async value=>{accepted.push(value);return{id:`run-${accepted.length}`};},getConversationType:async()=>null};
+  const api=createApi({config:settings,tokens:{tester:token},store,chat:{}});
+  const request=value=>Object.assign(Readable.from([Buffer.from(JSON.stringify(value))]),{method:'POST',url:'/v1/runs',headers:{authorization:`Bearer ${token}`}});
+  const first={conversationId:'chat',idempotencyKey:'daily',executionNamespace:'mail/daily',text:'run'};
+  assert.equal((await api(request(first))).status,202);assert.equal((await api(request(first))).status,202);
+  assert.equal(accepted[0].conversationId,'chat');assert.match(accepted[0].executionScope,/^system:[a-f0-9]{64}$/);
+  assert.equal(accepted[0].executionScope,accepted[1].executionScope);assert.equal(accepted[0].payload.conversationType,'group');
+  await assert.rejects(api(request({...first,conversationId:'unknown'})),{code:'conversation_type_unknown',status:422});
+  await assert.rejects(api(request({...first,conversationId:'chat',executionNamespace:'bad space'})),{code:'invalid_execution_namespace'});
 });
 test('chat effect registration covers media/reaction and checks reply membership', async () => {
   const effects = [];
