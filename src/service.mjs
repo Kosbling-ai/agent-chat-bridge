@@ -83,7 +83,11 @@ export async function startService({ config, configPath, env = process.env, log,
   try {
     store = await factories.store({ pool, onWriterLost: () => { writerHealthy = false; log('error', 'store_writer', 'failed', { code: 'writer_lost' }); } });
     checkCancelled();
-    codex = factories.codex({ bin, cwd, env: childEnv, threadDefaults: { approvalPolicy: 'never', sandbox: 'workspace-write', ...(config.codex.model ? { model: config.codex.model } : {}) } }, {
+    codex = factories.codex({ bin, cwd, env: childEnv,
+      ...(config.codex.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: config.codex.rpcTimeoutMs } : {}),
+      ...(config.codex.networkAccess !== undefined ? { networkAccess: config.codex.networkAccess } : {}),
+      ...(config.codex.reasoningEffort ? { reasoningEffort: config.codex.reasoningEffort } : {}),
+      threadDefaults: { approvalPolicy: 'never', sandbox: 'workspace-write', ...(config.codex.model ? { model: config.codex.model } : {}) } }, {
       onNotification: message => runtime.notification(message), onFault: event => runtime.onFault(event), log,
     });
     // Raw SDK logging can contain credentials or request content. Disable it.

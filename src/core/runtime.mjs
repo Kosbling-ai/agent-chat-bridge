@@ -16,8 +16,17 @@ import { observeNativeTurn, isTerminalTurn } from './observe-turn.mjs';
 const parse = value => typeof value === 'string' ? JSON.parse(value) : value;
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const nativeIds = ({ params = {} }) => ({ nativeThreadId: params.threadId ?? params.thread?.id, nativeTurnId: params.turnId ?? params.turn?.id });
+const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function stripBotMentionKeys(text, event, botOpenId) {
+  if (typeof text !== 'string' || !botOpenId) return text;
+  const keys = [...new Set((event.message?.mentions ?? []).filter(item => item.openId === botOpenId).map(item => item.key).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  if (!keys.length) return text;
+  return text.replace(new RegExp(`(?:${keys.map(escapeRegex).join('|')})(?![A-Za-z0-9_])`, 'g'), '').trim();
+}
+const promptText = (event, botOpenId) => stripBotMentionKeys(extractMessageText(event), event, botOpenId);
 
-export function createRuntime({ config, store, codex, chat, media, outbound, workspace, hookTokens = {}, fetchImpl = fetch, log = () => {} }) {
+export function createRuntime({ config, store, codex, chat, media, outbound, workspace, hookTokens = {}, fetchImpl = fetch, log = () => {}, now = Date.now }) {
   log = safeObserver(log);
   const connectionId = config.feishu.connectionId;
   const owner = randomUUID();
@@ -51,12 +60,16 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     const human = !event.isApp && !event.isSelf && event.actor.type === 'user';
     const allowed = human && (event.conversationType === 'p2p' ? config.routing.privateUserIds.includes(event.actor.openId) : Boolean(group && (group.userIds === undefined || group.userIds.includes(event.actor.openId))));
     const mentioned = event.message?.mentions?.some(mention => mention.openId === config.feishu.botOpenId);
-    const triggered = allowed && event.type === 'message.received' && (event.conversationType === 'p2p' || group?.trigger === 'all' || mentioned);
-    const text = extractMessageText(event);
+    const ageMs = Math.max(0, now() - Number(event.occurredAt || event.receivedAt || now()));
+    const stale = config.feishu.maxEventAgeMs > 0 && ageMs > config.feishu.maxEventAgeMs
+      && !(event.source === 'history_catchup' && event.conversationType === 'p2p');
+    const triggered = !stale && allowed && event.type === 'message.received' && (event.conversationType === 'p2p' || group?.trigger === 'all' || mentioned);
+    const text = promptText(event, config.feishu.botOpenId);
     // Unsupported attachment-only input is retained in inbox/hooks, never misread as text.
     const agentJob = triggered ? { payload: { text: typeof text === 'string' ? text : '', unsupported: !(typeof text === 'string' && text.trim()), messageId: event.messageId, source: 'chat', event } } : undefined;
     const hooks = config.hooks.filter(hook => hook.conversationIds.includes(event.conversationId) && !event.isSelf && !event.isApp).map(hook => ({ hookId: hook.id, payload: event }));
-    const result = await store.acceptInbound({ ...scope(event.conversationId), source: event.source, conversationType: event.conversationType, eventKey: event.eventKey, eventType: event.type, messageId: event.messageId, ...(event.type === 'message.recalled' ? { recalledMessageId: event.messageId } : {}), revision: event.revision, occurredAt: event.occurredAt, payload: event, semanticPayload: feishuEventIdentity(event), policyVersion: config.routing.version, passiveContext: Boolean(allowed && !triggered && group?.passiveContext && event.type === 'message.received'), agentJob, hooks });
+    const result = await store.acceptInbound({ ...scope(event.conversationId), source: event.source, conversationType: event.conversationType, eventKey: event.eventKey, eventType: event.type, messageId: event.messageId, ...(event.type === 'message.recalled' ? { recalledMessageId: event.messageId } : {}), revision: event.revision, occurredAt: event.occurredAt, payload: event, semanticPayload: feishuEventIdentity(event), policyVersion: config.routing.version, passiveContext: Boolean(!stale && allowed && !triggered && group?.passiveContext && event.type === 'message.received'), agentJob, hooks });
+    if (stale && allowed && event.type === 'message.received') log('warning', 'agent_ingress', 'ignored', { code: 'stale_codex_event', ageMs, maxAgeMs: config.feishu.maxEventAgeMs });
     return result;
   }
   async function notification(message) {
@@ -159,7 +172,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         return;
       }
       if (steer && await steer(job, buildConversationPrompt({ event: payload.event,
-        text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text,
+        text: prepared ? [stripBotMentionKeys(prepared.text, payload.event, config.feishu.botOpenId), prepared.addendum].filter(Boolean).join('\n\n') : payload.text,
         newThread: false, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }))) return;
       attempt = await store.beginAgentAttempt({ id: job.id, leaseToken: job.leaseToken, agentId: 'codex' });
       if (attempt.recoveryRequired) {
@@ -179,15 +192,20 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         if (!thread.thread?.id) throw Object.assign(new Error('invalid_thread_result'), { outcome: 'unknown' });
         attempt.nativeThreadId = thread.thread.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId });
-        const context = await store.readPassiveContext({ ...scope(job.conversationId), limit: 100 });
-        const contextEntries = context.map(item => { const event = parse(item.payload); return { event, text: extractMessageText(event) }; }).filter(item => item.text);
-        const inputText = buildConversationPrompt({ event: payload.event, text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: contextEntries, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) });
+        const usePassiveContext = payload.event?.conversationType === 'group' && !job.executionScope;
+        const context = usePassiveContext ? await store.readPassiveContext({ ...scope(job.conversationId),
+          fromOccurredAt: now() - 2 * 60 * 60 * 1000, throughOccurredAt: payload.event.occurredAt,
+          excludeMessageId: payload.event.messageId, limit: 10 }) : [];
+        const selectedContext = context.map(item => { const event = parse(item.payload); return { sequence: item.sequence, event, text: promptText(event, config.feishu.botOpenId) }; }).filter(item => item.text);
+        const contextEntries = selectedContext.map(({ event, text }) => ({ event, text }));
+        const inputText = buildConversationPrompt({ event: payload.event, text: prepared ? [stripBotMentionKeys(prepared.text, payload.event, config.feishu.botOpenId), prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: contextEntries, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) });
         rpcPhase = 'turn_admission';
-        const result = await codex.startTurn({ threadId: attempt.nativeThreadId, input: [{ type: 'text', text: inputText }], clientUserMessageId: job.id });
+        const result = await codex.startTurn({ threadId: attempt.nativeThreadId, input: [{ type: 'text', text: inputText }], clientUserMessageId: job.id,
+          ...(config.codex.reasoningEffort ? { effort: config.codex.reasoningEffort } : {}) });
         if (!result.turn?.id) throw Object.assign(new Error('invalid_turn_result'), { outcome: 'unknown' });
         attempt.nativeTurnId = result.turn.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId, nativeTurnId: attempt.nativeTurnId });
-        if (context.length) await store.consumePassiveContext({ ...scope(job.conversationId), runId: job.id, throughSequence: context.at(-1).sequence });
+        if (selectedContext.length) await store.consumePassiveContext({ ...scope(job.conversationId), runId: job.id, sequences: selectedContext.map(item => item.sequence) });
       }
       rpcPhase = 'observe_turn';
       const turn = await awaitTurn(job, attempt, attempt.nativeTurnId);

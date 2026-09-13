@@ -31,5 +31,6 @@ test('prompt integration preserves private cloud permission identity and separat
   assert.match(group, /群名称：Fixture group/);
   assert.match(group, /群消息 来自 other（open_id=other）/);
   assert.match(group, /提到你的消息 来自 human（open_id=human）/);
+  assert.match(buildConversationPrompt({ event: { ...event, conversationType: 'group' }, text: 'current', newThread: true }), /chat_id：chat/);
   assert.equal(buildConversationPrompt({ text: 'unchanged cron' }), 'unchanged cron');
 });

@@ -76,7 +76,6 @@ export function buildConversationPrompt({ event, text, context = [], newThread =
   if (!groupChat && outboxDir) sourcePrompt += '\n\n回发文件发布约定：结束本轮回答前必须完成并关闭回发目录中的文件；回答结束后不得继续由后台任务或持有的文件句柄写入这些产物。';
   if (!newThread) return sourcePrompt;
   if (groupChat) {
-    if (!group.name && !group.description) return sourcePrompt;
     return ['【飞书群聊上下文】', group.name ? `群名称：${group.name}` : '', group.description ? `群介绍：${group.description}` : '', `chat_id：${event.conversationId}`, '说明：这是本 Codex 会话绑定的飞书群，后续群成员 @ 机器人都会延续这个会话。'].filter(Boolean).join('\n') + '\n\n' + sourcePrompt;
   }
   return ['【飞书私聊会话】', `chat_id：${event.conversationId}`, event.actor?.openId ? `对方 open_id：${event.actor.openId}` : '', outboxDir ? `回发文件目录：${outboxDir}` : ''].filter(Boolean).join('\n') + '\n\n' + sourcePrompt;

@@ -33,11 +33,19 @@ export function createCodexAdapter(options, dependencies = {}) {
     throw error('invalid_codex_options');
   }
   const rpcTimeoutMs = positive(options.rpcTimeoutMs, 10000, 300000);
+  // Persistence callbacks and shutdown draining keep their own budget. Raising
+  // an RPC timeout must not silently make ACK-critical sinks hang for minutes.
+  const sinkTimeoutMs = positive(options.sinkTimeoutMs, 10000, 30000);
   const shutdownGraceMs = positive(options.shutdownGraceMs, 1000, 30000);
   const maxFrameBytes = positive(options.maxFrameBytes, 8 * 1024 * 1024, 64 * 1024 * 1024);
   const maxPendingRequests = positive(options.maxPendingRequests, 128, 10000);
   const maxQueuedNotifications = positive(options.maxQueuedNotifications, 256, 10000);
   const childEnv = { ...env };
+  if (options.networkAccess !== undefined && typeof options.networkAccess !== 'boolean') throw error('invalid_codex_options');
+  const spawnArgs = ['app-server', '--listen', 'stdio://', ...(options.networkAccess === undefined ? []
+    : ['-c', `sandbox_workspace_write.network_access=${options.networkAccess}`])];
+  const effort = options.reasoningEffort;
+  if (effort !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort)) throw error('invalid_codex_options');
   const threadDefaults = { ...(options.threadDefaults ?? {}) };
   const trustedThreadKeys = ['model', 'approvalPolicy', 'sandbox', 'developerInstructions', 'baseInstructions'];
   if ((options.threadDefaults !== undefined && !record(options.threadDefaults)) || Object.keys(threadDefaults).some((key) => !trustedThreadKeys.includes(key))
@@ -83,7 +91,7 @@ export function createCodexAdapter(options, dependencies = {}) {
     lifecycle('error', 'codex_connection', 'failed', code);
     if (!faultReported) {
       faultReported = true;
-      bounded(Promise.resolve().then(() => onFault({ code, outcome: 'unknown' })), rpcTimeoutMs, 'codex_fault_sink_timeout')
+      bounded(Promise.resolve().then(() => onFault({ code, outcome: 'unknown' })), sinkTimeoutMs, 'codex_fault_sink_timeout')
         .catch(() => lifecycle('error', 'codex_fault_sink', 'failed', 'codex_fault_sink_failed'));
     }
     terminate().catch(() => lifecycle('error', 'codex_shutdown', 'failed', 'codex_shutdown_timeout'));
@@ -118,7 +126,7 @@ export function createCodexAdapter(options, dependencies = {}) {
     if (++queued > maxQueuedNotifications) { queued--; fail('codex_notification_capacity'); return; }
     notificationChain = notificationChain.then(async () => {
       if (faultReported || state === 'stopped') return;
-      await bounded(Promise.resolve().then(() => onNotification(message)), rpcTimeoutMs, 'codex_notification_timeout');
+      await bounded(Promise.resolve().then(() => onNotification(message)), sinkTimeoutMs, 'codex_notification_timeout');
     }).catch(() => {
       notificationFailure = error('codex_notification_delivery_failed', { outcome: 'unknown' });
       fail(notificationFailure.code);
@@ -189,7 +197,7 @@ export function createCodexAdapter(options, dependencies = {}) {
     startPromise = (async () => {
       try {
         childClosed = new Promise((resolve) => { resolveClosed = resolve; });
-        child = spawnProcess(bin, ['app-server', '--listen', 'stdio://'], { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+        child = spawnProcess(bin, spawnArgs, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
         child.once('error', () => fail('codex_spawn_failed'));
         child.once('exit', () => { if (state !== 'stopping') fail('codex_process_exited'); });
         child.once('close', () => {
@@ -233,7 +241,7 @@ export function createCodexAdapter(options, dependencies = {}) {
       shutdownPromise = (async () => {
         try {
           await terminate();
-          await bounded(notificationChain, rpcTimeoutMs, 'codex_notification_timeout');
+          await bounded(notificationChain, sinkTimeoutMs, 'codex_notification_timeout');
           if (notificationFailure) throw notificationFailure;
         } catch (reason) {
           fail(reason instanceof CodexAdapterError ? reason.code : 'codex_shutdown_failed');
@@ -243,8 +251,8 @@ export function createCodexAdapter(options, dependencies = {}) {
       })();
       return shutdownPromise;
     },
-    startThread(params = {}) { checkedParams(params, []); return rpc('thread/start', { ...threadDefaults, cwd }); },
-    resumeThread(params) { return rpc('thread/resume', { ...checkedParams(params, ['threadId'], ['threadId']), ...threadDefaults, cwd }); },
+    startThread(params = {}) { checkedParams(params, []); return rpc('thread/start', { ...threadDefaults, cwd, ...(effort ? { config: { model_reasoning_effort: effort } } : {}) }); },
+    resumeThread(params) { return rpc('thread/resume', { ...checkedParams(params, ['threadId'], ['threadId']), ...threadDefaults, cwd, ...(effort ? { config: { model_reasoning_effort: effort } } : {}) }); },
     readThread(params) { return rpc('thread/read', checkedParams(params, ['threadId', 'includeTurns'], ['threadId'])); },
     startTurn(params) { if (!Array.isArray(params?.input) || !params.input.length) throw error('invalid_codex_input'); return rpc('turn/start', checkedParams(params, ['threadId', 'input', 'model', 'effort', 'clientUserMessageId'], ['threadId'])); },
     steerTurn(params) { if (!Array.isArray(params?.input) || !params.input.length) throw error('invalid_codex_input'); return rpc('turn/steer', checkedParams(params, ['threadId', 'expectedTurnId', 'input', 'clientUserMessageId'], ['threadId', 'expectedTurnId'])); },

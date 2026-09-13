@@ -5,7 +5,7 @@
     "hostEnv": "BRIDGE_DB_HOST", "portEnv": "BRIDGE_DB_PORT", "userEnv": "BRIDGE_DB_USER",
     "passwordEnv": "BRIDGE_DB_PASSWORD", "databaseEnv": "BRIDGE_DB_DATABASE"
   },
-  "codex": { "bin": "./codex", "cwd": "./workspace", "envNames": ["PATH", "HOME"] },
+  "codex": { "bin": "./codex", "cwd": "./workspace", "envNames": ["PATH", "HOME"], "reasoningEffort": "medium", "rpcTimeoutMs": 120000 },
   "feishu": { "connectionId": "primary", "appIdEnv": "BRIDGE_FEISHU_APP_ID", "appSecretEnv": "BRIDGE_FEISHU_APP_SECRET", "botOpenId": "replace_with_bot_open_id" },
   "routing": {
     "version": "1",

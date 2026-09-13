@@ -135,10 +135,16 @@ test('startup cancellation closes an actual spawned child while Feishu start is 
   let child, storeClosed = false, socketStopped = false, enter;
   const entered = new Promise(resolve => { enter = resolve; });
   const controller = new AbortController();
-  const runtimeConfig = validateConfig({ ...config, codex: { bin: process.execPath, cwd: directory, envNames: [] } });
+  const runtimeConfig = validateConfig({ ...config, codex: { bin: process.execPath, cwd: directory, envNames: [], reasoningEffort: 'high', networkAccess: false, rpcTimeoutMs: 120000 } });
   const started = startService({ config: runtimeConfig, configPath: join(directory, 'config.json'), env: { TEST_TOKEN: 'synthetic-token-for-service-only', TEST_APP: 'synthetic', TEST_SECRET: 'synthetic' }, signal: controller.signal, log: async () => { throw new Error('synthetic log'); }, dependencies: {
     pool: () => ({}), store: async () => ({ close: async () => { storeClosed = true; } }),
-    codex: (options, callbacks) => createCodexAdapter({ ...options, shutdownGraceMs: 100 }, { ...callbacks, spawnProcess: (_bin, _args, opts) => { child = spawn(process.execPath, [fixture], opts); return child; } }),
+    codex: (options, callbacks) => {
+      assert.equal(options.reasoningEffort, 'high'); assert.equal(options.networkAccess, false); assert.equal(options.rpcTimeoutMs, 120000);
+      return createCodexAdapter({ ...options, shutdownGraceMs: 100 }, { ...callbacks, spawnProcess: (_bin, args, opts) => {
+        assert.deepEqual(args, ['app-server', '--listen', 'stdio://', '-c', 'sandbox_workspace_write.network_access=false']);
+        child = spawn(process.execPath, [fixture], opts); return child;
+      } });
+    },
     sdk: { Client: class {}, WSClient: class {}, defaultHttpInstance: {} }, chat: () => ({ downloadResource: async () => { throw new Error('unexpected download'); }, uploadImage() {}, uploadFile() {}, sendMessage() {} }),
     feishu: () => ({ start: () => { enter(); return new Promise(() => {}); }, stop: () => { socketStopped = true; } }),
   } });

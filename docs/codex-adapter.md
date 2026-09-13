@@ -9,6 +9,9 @@ const codex = createCodexAdapter({
   bin: '/trusted/path/to/codex',
   cwd: '/trusted/workspace',
   env: explicitlyAllowedEnvironment,
+  reasoningEffort: 'high',
+  networkAccess: false,
+  rpcTimeoutMs: 120000,
   threadDefaults: { approvalPolicy: 'never', sandbox: 'workspace-write' },
 }, {
   onNotification: async ({ method, params }) => persistNotification(method, params),
@@ -18,11 +21,11 @@ const codex = createCodexAdapter({
 await codex.start();
 ```
 
-Core validates executable/workspace ownership and allowed environment names. The adapter requires an absolute cwd and an explicit environment map, snapshots both environment and trusted thread defaults, and does not inherit `process.env`. It spawns `bin app-server --listen stdio://` without a shell. Readiness requires an initialize response and sending initialized. `status()` returns `{state,pendingRequests,queuedNotifications}`; it is connection status, not model authentication or Store readiness.
+Core validates executable/workspace ownership and allowed environment names. The adapter requires an absolute cwd and an explicit environment map, snapshots both environment and trusted thread defaults, and does not inherit `process.env`. It spawns `bin app-server --listen stdio://` without a shell. When `networkAccess` is explicitly configured, it appends `-c sandbox_workspace_write.network_access=true|false`; omission adds no override. Readiness requires an initialize response and sending initialized. `status()` returns `{state,pendingRequests,queuedNotifications}`; it is connection status, not model authentication or Store readiness.
 
 `start()` is idempotent while starting/ready. `close()` is idempotent, rejects outstanding RPCs, sends SIGTERM, escalates to SIGKILL after the grace period, and waits a bounded time for child close and queued notification delivery. Never restart a closed instance. Shutdown cannot cancel a callback already running; core callbacks must have bounded I/O and fencing and must keep unfinished work recoverable. Shutdown while provider work is active does not prove it failed.
 
-Options and defaults: `rpcTimeoutMs=10000` (also callback deadline), `shutdownGraceMs=1000`, `maxFrameBytes=8388608`, `maxPendingRequests=128`, `maxQueuedNotifications=256`. Frames, unfinished stdout frames, pending requests, notification count, and stdin write buffering are bounded. Provider stderr is drained without logging or storage. Logs contain only fixed operations/status/codes; logging failures cannot interrupt cleanup. Core supplies its standard module/component fields and error reporting.
+Options and defaults: `rpcTimeoutMs=10000`, `sinkTimeoutMs=10000`, `shutdownGraceMs=1000`, `maxFrameBytes=8388608`, `maxPendingRequests=128`, `maxQueuedNotifications=256`. `rpcTimeoutMs` is independent from the at-most-30000 ms durable callback and notification-drain budget, so increasing a provider deadline cannot silently extend ACK-critical persistence or shutdown. Frames, unfinished stdout frames, pending requests, notification count, and stdin write buffering are bounded. Provider stderr is drained without logging or storage. Logs contain only fixed operations/status/codes; logging failures cannot interrupt cleanup. Core supplies its standard module/component fields and error reporting.
 
 ## Operations
 
@@ -30,14 +33,16 @@ All methods return the native RPC result. No method waits for a turn to complete
 
 | Method | Accepted parameters |
 | --- | --- |
-| `startThread()` | none; trusted constructor defaults and fixed cwd |
-| `resumeThread()` | `threadId`; same defaults and cwd |
+| `startThread()` | none; trusted constructor defaults, optional constructor reasoning config and fixed cwd |
+| `resumeThread()` | `threadId`; same defaults, reasoning config and cwd |
 | `readThread()` | `threadId`, optional `includeTurns` |
 | `startTurn()` | `threadId`, nonempty `input`, optional `model`, `effort`, `clientUserMessageId` |
 | `steerTurn()` | `threadId`, `expectedTurnId`, nonempty `input`, optional `clientUserMessageId` |
 | `interruptTurn()` | `threadId`, `turnId` |
 
 Unexpected top-level fields are rejected locally, including cwd, approval policy and sandbox overrides. Constructor thread defaults accept only model, approvalPolicy, sandbox, developerInstructions and baseInstructions (strings). Core authorizes model/input and validates schema-specific nested input. Local parameter validation may throw synchronously; use `await` inside a try/catch.
+
+Constructor `reasoningEffort` is a dedicated trusted field, not an arbitrary config dictionary. It accepts the same eight values as runtime configuration and produces only `config.model_reasoning_effort`. Core also sends it as `effort` on each new turn.
 
 ## Notifications and server requests
 

@@ -10,10 +10,24 @@ export function feishuEventIdentity(event) {
 }
 
 function id(value) { return typeof value === 'string' ? value : ''; }
+function senderName(value = {}) {
+  for (const candidate of [value.sender_name?.name, value.sender_name?.display_name,
+    value.sender_name?.zh_cn, value.sender_name?.en_us, value.name, value.display_name]) {
+    const text = id(candidate).trim();
+    if (text) return text;
+  }
+  return '';
+}
 function actor(value = {}) {
   const ids = value.sender_id || value.operator_id || value;
+  const name = senderName(value);
   return { type: id(value.sender_type || value.operator_type) || 'unknown',
-    openId: id(ids.open_id), userId: id(ids.user_id), unionId: id(ids.union_id) };
+    openId: id(ids.open_id), userId: id(ids.user_id), unionId: id(ids.union_id), ...(name ? { name } : {}) };
+}
+function timeMs(value, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return fallback;
+  return Math.round(number < 1e12 ? number * 1000 : number);
 }
 
 // Accepts both the SDK's flattened event and the original v2 envelope.
@@ -38,14 +52,14 @@ export function normalizeFeishuEvent(type, input, { connectionId, receivedAt = D
     eventId, eventKey: `${type}:${eventId}`,
     type: type === RECEIVE ? 'message.received' : 'message.recalled',
     source: 'live', receivedAt,
-    occurredAt: Number(message.recall_time || message.create_time || header.create_time) || null,
+    occurredAt: timeMs(message.recall_time || message.create_time || header.create_time, receivedAt),
     conversationId: message.chat_id, conversationType: id(message.chat_type) || 'unknown',
     messageId: message.message_id, revision,
     actor: sender, isApp: sender.type === 'app', isSelf: Boolean(botOpenId && sender.openId === botOpenId),
     message: { kind: id(message.message_type), content, parsedContent,
       parentId: id(message.parent_id), rootId: id(message.root_id), threadId: id(message.thread_id),
       mentions: (Array.isArray(message.mentions) ? message.mentions : []).map((mention) => ({
-        key: id(mention.key), name: id(mention.name), ...actor(mention.id),
+        ...actor(mention.id), key: id(mention.key), name: id(mention.name),
       })) },
     platform: { feishu: { eventType: type, appId: id(header.app_id), tenantKey: id(header.tenant_key) } },
   };

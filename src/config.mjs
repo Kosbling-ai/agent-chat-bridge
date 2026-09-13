@@ -72,6 +72,14 @@ function identifier(value, max) {
   if (result.length > max) throw new ConfigError('invalid_identifier_length');
   return result;
 }
+const reasoningEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+function reasoningEffort(value) {
+  if (typeof value !== 'string') throw new ConfigError('invalid_reasoning_effort');
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (!reasoningEfforts.has(normalized)) throw new ConfigError('invalid_reasoning_effort');
+  return normalized;
+}
 function validateRuntime(raw) {
   const enabled = ['storage', 'codex', 'feishu', 'routing'].some(key => raw[key] !== undefined);
   if (!enabled) {
@@ -81,13 +89,25 @@ function validateRuntime(raw) {
   for (const key of ['storage', 'codex', 'feishu', 'routing']) if (!raw[key]) throw new ConfigError('runtime_components_required');
   object(raw.storage, ['hostEnv', 'portEnv', 'userEnv', 'passwordEnv', 'databaseEnv'], 'invalid_storage_fields');
   const storage = Object.fromEntries(['hostEnv', 'portEnv', 'userEnv', 'passwordEnv', 'databaseEnv'].map(key => [key, reference(raw.storage[key])]));
-  object(raw.codex, ['bin', 'cwd', 'envNames', 'model', 'rolloverIdleMs', 'rolloverOnRulesUpdate', 'rulesFiles', 'steering', 'proxyEnv'], 'invalid_codex_fields');
+  object(raw.codex, ['bin', 'cwd', 'envNames', 'model', 'reasoningEffort', 'networkAccess', 'rpcTimeoutMs', 'rolloverIdleMs', 'rolloverOnRulesUpdate', 'rulesFiles', 'steering', 'proxyEnv'], 'invalid_codex_fields');
   const codex = { bin: string(raw.codex.bin), cwd: string(raw.codex.cwd), envNames: strings(raw.codex.envNames ?? []).map(codexEnvironmentName) };
   if (raw.codex.proxyEnv !== undefined) {
     object(raw.codex.proxyEnv, ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'], 'invalid_codex_proxy_fields');
     codex.proxyEnv = Object.fromEntries(Object.entries(raw.codex.proxyEnv).map(([name, source]) => [name, reference(source)]));
   }
   if (raw.codex.model !== undefined) codex.model = string(raw.codex.model);
+  if (raw.codex.reasoningEffort !== undefined) {
+    const normalized = reasoningEffort(raw.codex.reasoningEffort);
+    if (normalized) codex.reasoningEffort = normalized;
+  }
+  if (raw.codex.networkAccess !== undefined) {
+    if (typeof raw.codex.networkAccess !== 'boolean') throw new ConfigError('invalid_network_access');
+    codex.networkAccess = raw.codex.networkAccess;
+  }
+  if (raw.codex.rpcTimeoutMs !== undefined) {
+    if (!Number.isSafeInteger(raw.codex.rpcTimeoutMs) || raw.codex.rpcTimeoutMs < 1 || raw.codex.rpcTimeoutMs > 300000) throw new ConfigError('invalid_rpc_timeout');
+    codex.rpcTimeoutMs = raw.codex.rpcTimeoutMs;
+  }
   codex.steering = raw.codex.steering ?? true;
   if (typeof codex.steering !== 'boolean') throw new ConfigError('invalid_steering_flag');
   codex.rolloverIdleMs = raw.codex.rolloverIdleMs ?? 2 * 24 * 60 * 60 * 1000;
@@ -96,10 +116,12 @@ function validateRuntime(raw) {
   if (typeof codex.rolloverOnRulesUpdate !== 'boolean') throw new ConfigError('invalid_rules_rollover');
   codex.rulesFiles = strings(raw.codex.rulesFiles ?? ['AGENTS.md']);
   if (codex.rulesFiles.length > 20 || codex.rulesFiles.some(path => path.startsWith('/') || path.split(/[\\/]/).includes('..'))) throw new ConfigError('invalid_rules_files');
-  object(raw.feishu, ['connectionId', 'appIdEnv', 'appSecretEnv', 'botOpenId', 'catchup', 'mediaBudgetBytes', 'outputBudgetBytes'], 'invalid_feishu_fields');
+  object(raw.feishu, ['connectionId', 'appIdEnv', 'appSecretEnv', 'botOpenId', 'catchup', 'maxEventAgeMs', 'mediaBudgetBytes', 'outputBudgetBytes'], 'invalid_feishu_fields');
   if (raw.feishu.catchup !== undefined && typeof raw.feishu.catchup !== 'boolean') throw new ConfigError('invalid_catchup_flag');
   const feishu = { connectionId: identifier(raw.feishu.connectionId, 128), appIdEnv: reference(raw.feishu.appIdEnv), appSecretEnv: reference(raw.feishu.appSecretEnv), botOpenId: identifier(raw.feishu.botOpenId, 512) };
   feishu.catchup = raw.feishu.catchup ?? true;
+  feishu.maxEventAgeMs = raw.feishu.maxEventAgeMs ?? 10 * 60 * 1000;
+  if (!Number.isSafeInteger(feishu.maxEventAgeMs) || feishu.maxEventAgeMs < 0 || feishu.maxEventAgeMs > 7 * 24 * 60 * 60 * 1000) throw new ConfigError('invalid_event_age');
   if (raw.feishu.mediaBudgetBytes !== undefined && (!Number.isSafeInteger(raw.feishu.mediaBudgetBytes) || raw.feishu.mediaBudgetBytes < 20 * 1024 * 1024 || raw.feishu.mediaBudgetBytes > 1024 * 1024 * 1024)) throw new ConfigError('invalid_media_budget');
   feishu.mediaBudgetBytes = raw.feishu.mediaBudgetBytes ?? 128 * 1024 * 1024;
   if (raw.feishu.outputBudgetBytes !== undefined && (!Number.isSafeInteger(raw.feishu.outputBudgetBytes) || raw.feishu.outputBudgetBytes < 28 * 1024 * 1024 || raw.feishu.outputBudgetBytes > 1024 * 1024 * 1024)) throw new ConfigError('invalid_output_budget');

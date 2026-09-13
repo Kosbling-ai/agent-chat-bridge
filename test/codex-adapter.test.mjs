@@ -58,7 +58,8 @@ async function setup(t, mode = 'normal', overrides = {}, callbacks = {}) {
   const adapter = createCodexAdapter({ bin: 'fixture-codex', cwd: directory, env: { MODE: mode }, rpcTimeoutMs: 500, shutdownGraceMs: 100, ...overrides }, {
     spawnProcess(bin, args, options) {
       assert.equal(bin, 'fixture-codex');
-      assert.deepEqual(args, ['app-server', '--listen', 'stdio://']);
+      assert.deepEqual(args, ['app-server', '--listen', 'stdio://', ...(overrides.networkAccess === undefined ? []
+        : ['-c', `sandbox_workspace_write.network_access=${overrides.networkAccess}`])]);
       assert.equal(options.shell, false);
       assert.deepEqual(options.env, { MODE: mode });
       const child = spawn(process.execPath, [fixture], options); children.push(child); return child;
@@ -101,6 +102,20 @@ test('handshake, split frames, correlated out-of-order RPC and fixed workspace',
   assert.equal(adapter.status().state, 'ready');
   await Promise.all([adapter.close(), adapter.close()]);
   await assert.rejects(adapter.start(), { code: 'codex_lifecycle_closed' });
+});
+
+for (const networkAccess of [true, false]) test(`explicit network access ${networkAccess} and reasoning effort reach native admission`, options, async t => {
+  const { adapter } = await setup(t, 'normal', { networkAccess, reasoningEffort: 'ultra' });
+  await adapter.start();
+  assert.deepEqual((await adapter.startThread()).params.config, { model_reasoning_effort: 'ultra' });
+  assert.deepEqual((await adapter.resumeThread({ threadId: 't1' })).params.config, { model_reasoning_effort: 'ultra' });
+  assert.throws(() => adapter.startThread({ config: { arbitrary: true } }), { code: 'invalid_codex_params' });
+});
+
+test('omitted network and reasoning controls add no native override', options, async t => {
+  const { adapter } = await setup(t);
+  await adapter.start();
+  assert.equal(Object.hasOwn((await adapter.startThread()).params, 'config'), false);
 });
 
 test('admission precedes immediate completion notification and notifications are ordered', options, async t => {
@@ -202,10 +217,10 @@ test('close escalates SIGTERM to SIGKILL and rejects pending work', options, asy
   assert.equal(adapter.status().pendingRequests, 0);
 });
 
-test('a single stalled notification fails observably instead of blocking later work forever', options, async t => {
+test('sink timeout remains short when the RPC timeout is raised', options, async t => {
   let resolveFault;
   const failure = new Promise(resolve => { resolveFault = resolve; });
-  const { adapter } = await setup(t, 'normal', { rpcTimeoutMs: 100 }, {
+  const { adapter } = await setup(t, 'normal', { rpcTimeoutMs: 1000, sinkTimeoutMs: 100 }, {
     onNotification: () => new Promise(() => {}), onFault: async value => { resolveFault(value); },
   });
   await adapter.start();
