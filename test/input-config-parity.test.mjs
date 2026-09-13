@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateConfig } from '../src/config.mjs';
-import { normalizeFeishuEvent, RECEIVE } from '../src/channels/feishu/normalize.mjs';
+import { normalizeFeishuEvent, feishuEventIdentity, RECEIVE, RECALL } from '../src/channels/feishu/normalize.mjs';
 import { createRuntime } from '../src/core/runtime.mjs';
 
 const NOW = 1_700_000_000_000;
@@ -37,9 +37,11 @@ test('normalize preserves display name priority and canonical millisecond event 
   const normalized = normalizeFeishuEvent(RECEIVE, rawEvent({ createTime: '1700000000' }), { connectionId: 'fixture', botOpenId: 'bot', receivedAt: NOW + 1 });
   assert.equal(normalized.actor.name, 'Alice');
   assert.equal(normalized.occurredAt, NOW);
+  assert.equal(normalized.occurredAtSource, 'platform');
   assert.equal(normalized.message.mentions[0].name, 'Bot', 'mention display name must not be overwritten by empty actor metadata');
   const fallback = normalizeFeishuEvent(RECEIVE, rawEvent({ createTime: 'invalid' }), { connectionId: 'fixture', receivedAt: 1234 });
   assert.equal(fallback.occurredAt, 1234);
+  assert.equal(fallback.occurredAtSource, 'received_at');
   for (const [sender, expected] of [
     [{ sender_name: { display_name: 'Display' } }, 'Display'], [{ sender_name: { zh_cn: '中文名' } }, '中文名'],
     [{ sender_name: { en_us: 'English' } }, 'English'], [{ name: 'Name' }, 'Name'], [{ display_name: 'Last' }, 'Last'],
@@ -47,6 +49,22 @@ test('normalize preserves display name priority and canonical millisecond event 
     const value = normalizeFeishuEvent(RECEIVE, { ...rawEvent(), sender: { sender_type: 'user', sender_id: { open_id: 'human' }, ...sender } }, { connectionId: 'fixture' });
     assert.equal(value.actor.name, expected);
   }
+});
+
+test('local receipt-time fallback never destabilizes receive or recall semantic identity', () => {
+  const cases = [];
+  const missing = rawEvent(); delete missing.create_time; delete missing.message.create_time;
+  cases.push([RECEIVE, missing], [RECALL, missing], [RECEIVE, rawEvent({ createTime: 'invalid' })], [RECALL, rawEvent({ createTime: '0' })]);
+  for (const [type, raw] of cases) {
+    const first = normalizeFeishuEvent(type, raw, { connectionId: 'fixture', receivedAt: NOW });
+    const retry = normalizeFeishuEvent(type, raw, { connectionId: 'fixture', receivedAt: NOW + 1000 });
+    assert.equal(first.eventKey, retry.eventKey);
+    assert.notEqual(first.occurredAt, retry.occurredAt);
+    assert.deepEqual(feishuEventIdentity(first), feishuEventIdentity(retry));
+  }
+  const platform = normalizeFeishuEvent(RECEIVE, rawEvent({ createTime: String(NOW) }), { connectionId: 'fixture', receivedAt: NOW + 5000 });
+  const changed = normalizeFeishuEvent(RECEIVE, rawEvent({ createTime: String(NOW + 1) }), { connectionId: 'fixture', receivedAt: NOW + 5000 });
+  assert.notDeepEqual(feishuEventIdentity(platform), feishuEventIdentity(changed), 'real platform occurrence changes remain semantic');
 });
 
 test('validated Codex controls normalize effort while preserving omitted network and RPC defaults', () => {
@@ -70,6 +88,8 @@ test('validated Codex controls normalize effort while preserving omitted network
   for (const reasoningEffort of ['invalid', 1, null]) assert.throws(() => validateConfig({ ...raw, codex: { ...raw.codex, reasoningEffort } }), { code: 'invalid_reasoning_effort' });
   for (const networkAccess of ['true', 1]) assert.throws(() => validateConfig({ ...raw, codex: { ...raw.codex, networkAccess } }), { code: 'invalid_network_access' });
   for (const rpcTimeoutMs of [0, 300001, 1.5]) assert.throws(() => validateConfig({ ...raw, codex: { ...raw.codex, rpcTimeoutMs } }), { code: 'invalid_rpc_timeout' });
+  for (const maxEventAgeMs of [-1, 0, 8 * 24 * 60 * 60 * 1000]) assert.equal(validateConfig({ ...raw, feishu: { ...raw.feishu, maxEventAgeMs } }).feishu.maxEventAgeMs, maxEventAgeMs);
+  for (const maxEventAgeMs of [Number.MAX_SAFE_INTEGER + 1, 1.5, '600000']) assert.throws(() => validateConfig({ ...raw, feishu: { ...raw.feishu, maxEventAgeMs } }), { code: 'invalid_event_age' });
 });
 
 test('normalized group input runs through the queue into bounded context prompt and Codex effort', async () => {

@@ -121,7 +121,7 @@ function validateRuntime(raw) {
   const feishu = { connectionId: identifier(raw.feishu.connectionId, 128), appIdEnv: reference(raw.feishu.appIdEnv), appSecretEnv: reference(raw.feishu.appSecretEnv), botOpenId: identifier(raw.feishu.botOpenId, 512) };
   feishu.catchup = raw.feishu.catchup ?? true;
   feishu.maxEventAgeMs = raw.feishu.maxEventAgeMs ?? 10 * 60 * 1000;
-  if (!Number.isSafeInteger(feishu.maxEventAgeMs) || feishu.maxEventAgeMs < 0 || feishu.maxEventAgeMs > 7 * 24 * 60 * 60 * 1000) throw new ConfigError('invalid_event_age');
+  if (!Number.isSafeInteger(feishu.maxEventAgeMs)) throw new ConfigError('invalid_event_age');
   if (raw.feishu.mediaBudgetBytes !== undefined && (!Number.isSafeInteger(raw.feishu.mediaBudgetBytes) || raw.feishu.mediaBudgetBytes < 20 * 1024 * 1024 || raw.feishu.mediaBudgetBytes > 1024 * 1024 * 1024)) throw new ConfigError('invalid_media_budget');
   feishu.mediaBudgetBytes = raw.feishu.mediaBudgetBytes ?? 128 * 1024 * 1024;
   if (raw.feishu.outputBudgetBytes !== undefined && (!Number.isSafeInteger(raw.feishu.outputBudgetBytes) || raw.feishu.outputBudgetBytes < 28 * 1024 * 1024 || raw.feishu.outputBudgetBytes > 1024 * 1024 * 1024)) throw new ConfigError('invalid_output_budget');
