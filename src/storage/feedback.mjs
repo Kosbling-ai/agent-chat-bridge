@@ -50,6 +50,10 @@ function publicRow(row) {
   result.reactionId = result.reactionId ?? null;
   result.cardTailId = result.cardTailId ?? null;
   result.typingTailId = result.typingTailId ?? null;
+  result.projectionVersion = Number(result.projectionVersion ?? 0);
+  result.deliveredProjectionVersion = Number(result.deliveredProjectionVersion ?? 0);
+  result.typingCompletion = result.typingCompletion ?? 'none';
+  result.workPending = Boolean(result.workPending);
   result.nativeThreadId = result.nativeThreadId ?? null;
   result.nativeTurnId = result.nativeTurnId ?? null;
   result.requesterOpenId = result.requesterOpenId ?? null;
@@ -61,8 +65,9 @@ function publicRow(row) {
 
 const feedbackColumns = `f.run_id,f.connection_id,f.conversation_id,f.execution_scope,f.app_id,
   f.input_message_id,f.requester_open_id,f.generation,f.native_thread_id,f.native_turn_id,
-  f.cursor,f.version,f.projection,f.desired_status,f.answer,f.card_message_id,f.reaction_id,
-  f.card_tail_id,f.typing_tail_id,f.delivery,f.completion,f.next_poll_at,f.created_at,f.updated_at`;
+  f.\`cursor\` AS \`cursor\`,f.version,f.projection,f.projection_version,f.delivered_projection_version,
+  f.desired_status,f.answer,f.card_message_id,f.reaction_id,f.card_tail_id,f.typing_tail_id,
+  f.typing_completion,f.delivery,f.completion,f.work_pending,f.next_poll_at,f.created_at,f.updated_at`;
 
 /** Feedback storage shares the Store writer fence and the existing bridge_outbox. */
 export function feedbackOperations({ read, write, now = Date.now, insertOutbox }) {
@@ -114,9 +119,10 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
           WHERE job_id=? FOR UPDATE`, [runId]);
         if (!feedback || !attempt || Number(attempt.generation) !== expectedGeneration
             || attempt.native_thread_id !== nativeThreadId || (nativeTurnId && attempt.native_turn_id !== nativeTurnId)
-            || (feedback.generation != null && Number(feedback.generation) !== expectedGeneration)
-            || (feedback.nativeThreadId && feedback.nativeThreadId !== nativeThreadId)
-            || (feedback.nativeTurnId && feedback.nativeTurnId !== nativeTurnId)) throw new StoreError('feedback_attempt_conflict');
+            || (feedback.nativeTurnId && (Number(feedback.generation) !== expectedGeneration
+              || feedback.nativeThreadId !== nativeThreadId || feedback.nativeTurnId !== nativeTurnId))) {
+          throw new StoreError('feedback_attempt_conflict');
+        }
         await c.execute(`UPDATE bridge_feedback SET generation=?,native_thread_id=?,native_turn_id=COALESCE(?,native_turn_id),
           updated_at=? WHERE run_id=?`, [expectedGeneration,nativeThreadId,nativeTurnId,now(),runId]);
         return selectFeedback(c, runId);
@@ -139,13 +145,19 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
       return read(async c => {
         const take = pageLimit(input.limit);
         const after = input.afterRunId == null ? '' : required(input.afterRunId, 36);
+        const afterPollAt = input.afterNextPollAt == null ? -1 : Number(input.afterNextPollAt);
+        if (!Number.isSafeInteger(afterPollAt) || afterPollAt < -1) throw new StoreError('invalid_feedback_poll');
         const [rows] = await c.execute(`SELECT ${feedbackColumns},j.kind AS job_kind,j.status AS job_status,
           j.payload AS job_payload,j.result AS job_result,j.error_code AS job_error_code
           FROM bridge_feedback f JOIN bridge_jobs j ON j.id=f.run_id
-          WHERE f.connection_id=? AND f.run_id>? ${input.actionable === true ? "AND f.completion<>'delivered' AND f.next_poll_at<=?" : ''}
-          ORDER BY f.run_id LIMIT ${take + 1}`, [required(input.connectionId,128),after,...(input.actionable === true ? [now()] : [])]);
+          WHERE f.connection_id=? ${input.actionable === true
+            ? 'AND f.work_pending=1 AND f.next_poll_at<=? AND (f.next_poll_at>? OR (f.next_poll_at=? AND f.run_id>?))'
+            : 'AND f.run_id>?'}
+          ORDER BY ${input.actionable === true ? 'f.next_poll_at,' : ''}f.run_id LIMIT ${take + 1}`,
+          input.actionable === true ? [required(input.connectionId,128),now(),afterPollAt,afterPollAt,after]
+            : [required(input.connectionId,128),after]);
         const items = rows.slice(0,take).map(publicRow);
-        return { items, nextCursor: rows.length > take ? items.at(-1).runId : null };
+        return { items, nextCursor: rows.length > take ? { runId: items.at(-1).runId, nextPollAt: Number(items.at(-1).nextPollAt) } : null };
       });
     },
 
@@ -157,6 +169,8 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
         if (Number(row.version) !== Number(input.expectedVersion)) throw new StoreError('feedback_version_conflict');
         if (!Number.isSafeInteger(Number(input.cursor)) || Number(input.cursor) < Number(row.cursor)) throw new StoreError('invalid_feedback_cursor');
         const nextProjection = projection(input.projection ?? row.projection, runId);
+        const projectionChanged = json(nextProjection) !== json(row.projection);
+        const projectionVersion = row.projectionVersion + (projectionChanged ? 1 : 0);
         const desiredStatus = input.desiredStatus ?? row.desiredStatus;
         if (!['running','completed','failed','interrupted','retrying','deferred'].includes(desiredStatus)) throw new StoreError('invalid_feedback_status');
         const answer = input.answer === undefined ? row.answer : input.answer == null ? null : String(input.answer);
@@ -185,20 +199,26 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
                 || failedPayload?.executionScope !== row.executionScope) throw new StoreError('invalid_feedback_effect');
             predecessorId = failed.predecessor_id;
           }
-          const payload = { ...effect.payload, feedbackRunId: runId, executionScope: row.executionScope };
+          const payload = { ...effect.payload, feedbackRunId: runId, executionScope: row.executionScope,
+            ...(effect.lane === 'card' ? { feedbackProjectionVersion: projectionVersion } : {}) };
           const recorded = await insertOutbox(c, { connectionId: row.connectionId, conversationId: row.conversationId,
             executionScope: row.executionScope, jobId: null, predecessorId, idempotencyKey: `feedback:${runId}:${effectKey}`,
             kind: effect.kind, payload, ...(effect.platformUuid ? { platformUuid: effect.platformUuid } : {}) });
           effects.push({ ...recorded, lane: effect.lane, kind: effect.kind });
           if (effect.lane === 'card') cardTailId = recorded.id; else typingTailId = recorded.id;
         }
+        let typingCompletion = input.typingCompletion ?? row.typingCompletion;
+        if ((input.effects ?? []).some(effect => effect.kind === 'feedback_reaction_add')) typingCompletion = 'pending';
+        if (!['none','pending','removed','failed','unknown'].includes(typingCompletion)) throw new StoreError('invalid_typing_completion');
         const version = Number(row.version) + 1;
         const nextPollAt = input.nextPollAt ?? now() + 1000;
         if (!Number.isSafeInteger(Number(nextPollAt)) || Number(nextPollAt) < 0) throw new StoreError('invalid_feedback_poll');
-        const [updated] = await c.execute(`UPDATE bridge_feedback SET cursor=?,version=?,projection=?,desired_status=?,answer=?,
-          card_tail_id=?,typing_tail_id=?,delivery=?,completion=?,next_poll_at=?,updated_at=?
-          WHERE run_id=? AND version=?`, [Number(input.cursor),version,json(nextProjection),desiredStatus,answer,cardTailId,
-          typingTailId,delivery,completion,Number(nextPollAt),now(),runId,Number(input.expectedVersion)]);
+        const workPending = input.workPending == null
+          ? ((input.effects ?? []).length ? true : row.workPending) : input.workPending === true;
+        const [updated] = await c.execute(`UPDATE bridge_feedback SET \`cursor\`=?,version=?,projection=?,projection_version=?,desired_status=?,answer=?,
+          card_tail_id=?,typing_tail_id=?,typing_completion=?,delivery=?,completion=?,work_pending=?,next_poll_at=?,updated_at=?
+          WHERE run_id=? AND version=?`, [Number(input.cursor),version,json(nextProjection),projectionVersion,desiredStatus,answer,cardTailId,
+          typingTailId,typingCompletion,delivery,completion,workPending ? 1 : 0,Number(nextPollAt),now(),runId,Number(input.expectedVersion)]);
         if (updated.affectedRows !== 1) throw new StoreError('feedback_version_conflict');
         return { ...(await selectFeedback(c, runId)), effects };
       });
@@ -215,13 +235,25 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
           for (const effect of rows) effects.set(effect.id, effect);
         }
         let cardMessageId = row.cardMessageId, reactionId = row.reactionId, completion = row.completion;
+        let deliveredProjectionVersion = row.deliveredProjectionVersion, typingCompletion = row.typingCompletion;
+        let cardPending = false, typingPending = false;
         for (const effect of effects.values()) {
           const result = parse(effect.result);
           const payload = parse(effect.payload);
           if (payload?.feedbackRunId !== row.runId || payload?.executionScope !== row.executionScope) throw new StoreError('feedback_effect_conflict');
           if (effect.status === 'sent' && effect.kind === 'feedback_create') cardMessageId = result?.message_id ?? result?.messageId ?? cardMessageId;
-          if (effect.status === 'sent' && effect.kind === 'feedback_reaction_add') reactionId = result?.reaction_id ?? result?.reactionId ?? reactionId;
-          if (effect.status === 'sent' && effect.kind === 'feedback_reaction_remove') reactionId = null;
+          if (effect.status === 'sent' && ['feedback_create','feedback_patch','feedback_post'].includes(effect.kind)) {
+            deliveredProjectionVersion = Math.max(deliveredProjectionVersion, Number(payload?.feedbackProjectionVersion ?? 0));
+          }
+          if (effect.status === 'sent' && effect.kind === 'feedback_reaction_add') {
+            reactionId = result?.reaction_id ?? result?.reactionId ?? reactionId;
+            typingCompletion = reactionId ? 'pending' : 'unknown';
+          }
+          if (effect.status === 'sent' && effect.kind === 'feedback_reaction_remove') { reactionId = null; typingCompletion = 'removed'; }
+          if (effect.kind.startsWith('feedback_reaction_') && effect.status === 'failed') typingCompletion = 'failed';
+          if (effect.kind.startsWith('feedback_reaction_') && effect.status === 'unknown') typingCompletion = 'unknown';
+          if (effect.id === row.cardTailId && ['pending','running'].includes(effect.status)) cardPending = true;
+          if (effect.id === row.typingTailId && ['pending','running'].includes(effect.status)) typingPending = true;
           if (row.desiredStatus !== 'running' && effect.id === row.cardTailId
               && payload?.feedbackTerminalStatus === row.desiredStatus) {
             if (effect.status === 'sent') completion = 'delivered';
@@ -229,8 +261,14 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
             else if (effect.status === 'failed') completion = 'failed';
           }
         }
-        await c.execute(`UPDATE bridge_feedback SET card_message_id=?,reaction_id=?,completion=?,next_poll_at=?,updated_at=? WHERE run_id=?`,
-          [cardMessageId,reactionId,completion,now(),now(),row.runId]);
+        const cardTail = effects.get(row.cardTailId);
+        const cardRecoverable = row.desiredStatus === 'running' && (Boolean(row.cardTailId) || row.workPending) && cardTail?.status !== 'unknown'
+          || cardTail?.status === 'failed' || cardPending
+          || cardTail?.status === 'sent' && row.projectionVersion > deliveredProjectionVersion;
+        const workPending = Boolean(cardRecoverable || typingPending || typingCompletion === 'pending');
+        await c.execute(`UPDATE bridge_feedback SET card_message_id=?,reaction_id=?,delivered_projection_version=?,typing_completion=?,
+          completion=?,work_pending=?,next_poll_at=?,updated_at=? WHERE run_id=?`,
+          [cardMessageId,reactionId,deliveredProjectionVersion,typingCompletion,completion,workPending ? 1 : 0,now(),now(),row.runId]);
         return selectFeedback(c, row.runId);
       });
     },

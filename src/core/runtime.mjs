@@ -177,12 +177,13 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         log(rejected === 'failed' ? 'error' : 'warning', 'agent_run', 'rejected', { code: `input_${rejected}` });
         return;
       }
+      if (feedback) await feedback.start(job);
       if (steer && await steer(job, buildConversationPrompt({ event: payload.event,
         text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text,
         newThread: false, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }))) return;
       attempt = await store.beginAgentAttempt({ id: job.id, leaseToken: job.leaseToken, agentId: 'codex' });
-      if (feedback && attempt.nativeThreadId) await feedback.bind(job, attempt);
       if (attempt.recoveryRequired) {
+        if (feedback && attempt.nativeThreadId) await feedback.bind(job, attempt);
         if (!attempt.nativeThreadId || !attempt.nativeTurnId) { await hold(job, 'agent_admission_unknown'); return; }
         rpcPhase = 'recovery_read';
         const result = await codex.readThread({ threadId: attempt.nativeThreadId, includeTurns: true });

@@ -32,8 +32,13 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
   async function ensure(job) {
     const identity = feedbackIdentity(job, appId);
     if (!identity) return null;
-    let row = await store.ensureFeedback(identity);
-    if (!row.cardTailId && Number(row.version) === 0) {
+    return store.ensureFeedback(identity);
+  }
+
+  async function start(job) {
+    let row = await ensure(job);
+    if (!row) return null;
+    if (!row.cardTailId) {
       const content = renderExecutionCard(row.projection);
       const effects = [{ lane: 'card', kind: 'feedback_create', effectKey: 'card:create',
         payload: { kind: 'interactive', content } }];
@@ -41,7 +46,7 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
         payload: { messageId: row.inputMessageId, emojiType: 'Typing' } });
       try {
         row = await store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor: row.cursor,
-          projection: row.projection, effects, nextPollAt: now() });
+          projection: row.projection, effects, workPending: true, nextPollAt: now() });
       } catch (error) {
         if (error.code !== 'feedback_version_conflict') throw error;
         row = await store.getFeedbackByRun({ runId: row.runId });
@@ -86,11 +91,11 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
       }
       if (events.length < 100) break;
     }
-    if (!changed && cursor === Number(row.cursor)) return row;
     const tail = await effectStatus(store, row.cardTailId);
     const effects = [];
-    if (changed && row.cardMessageId && tail?.status === 'sent') {
-      effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `progress:${cursor}`,
+    const nextProjectionVersion = Number(row.projectionVersion) + (changed ? 1 : 0);
+    if (row.cardMessageId && tail?.status === 'sent' && nextProjectionVersion > Number(row.deliveredProjectionVersion)) {
+      effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `progress:${nextProjectionVersion}`,
         payload: { cardMessageId: row.cardMessageId, content: renderExecutionCard(projection) } });
     }
     return store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor, projection, effects,
@@ -109,6 +114,11 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
         projection: row.projection, effects: [{ lane: 'typing', kind: 'feedback_post', effectKey: 'typing:fallback', afterFailedTail: true,
           payload: { kind: 'text', content: { text: '收到，正在查询。' } } }], nextPollAt: now() + 1000 });
     }
+    if (terminal(row.desiredStatus) && row.reactionId && effect.kind === 'feedback_reaction_add' && effect.status === 'sent') {
+      return store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor: row.cursor,
+        projection: row.projection, effects: [{ lane: 'typing', kind: 'feedback_reaction_remove', effectKey: 'typing:remove',
+          payload: { messageId: row.inputMessageId, reactionId: row.reactionId } }], nextPollAt: now() + 1000 });
+    }
     return row;
   }
 
@@ -117,6 +127,7 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
     let row = await bind(job, attempt);
     if (!row) return { enabled: false, predecessorId: null };
     row = await store.reconcileFeedback({ runId: row.runId });
+    row = await reconcileTyping(row);
     const existingTail = await effectStatus(store, row.cardTailId);
     const existingTailPayload = parse(existingTail?.payload);
     if (terminal(row.desiredStatus) && existingTailPayload?.feedbackTerminalStatus === row.desiredStatus
@@ -129,8 +140,10 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
     const cardTail = existingTail;
     const typingTail = await effectStatus(store, row.typingTailId);
     const effects = [];
-    if (row.reactionId && typingTail?.status === 'sent') effects.push({ lane: 'typing', kind: 'feedback_reaction_remove',
-      effectKey: 'typing:remove', payload: { messageId: row.inputMessageId, reactionId: row.reactionId } });
+    if (row.reactionId && typingTail?.kind === 'feedback_reaction_add' && typingTail.status === 'sent') {
+      effects.push({ lane: 'typing', kind: 'feedback_reaction_remove', effectKey: 'typing:remove',
+        payload: { messageId: row.inputMessageId, reactionId: row.reactionId } });
+    }
     let delivery = row.delivery;
     if (row.cardMessageId && cardTail?.status === 'sent') {
       try {
@@ -174,6 +187,12 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
   async function process(row) {
     try {
       row = await store.reconcileFeedback({ runId: row.runId });
+      if (!row.cardTailId && row.desiredStatus === 'running') {
+        await store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor: row.cursor,
+          projection: row.projection, workPending: row.jobStatus !== 'succeeded' || row.jobResult?.status !== 'input_ignored',
+          nextPollAt: now() + 1000 });
+        return;
+      }
       row = await reconcileTyping(row);
       row = await projectNative(row);
       if (row.jobStatus === 'failed' && !terminal(row.desiredStatus)) {
@@ -196,14 +215,15 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
   }
 
   async function poll() {
-    let afterRunId;
+    let cursor;
     for (let page = 0; page < 10; page++) {
-      const result = await store.listFeedback({ connectionId, afterRunId, limit: 25, actionable: true });
+      const result = await store.listFeedback({ connectionId, afterRunId: cursor?.runId,
+        afterNextPollAt: cursor?.nextPollAt, limit: 25, actionable: true });
       for (const row of result.items) await process(row);
       if (!result.nextCursor) break;
-      afterRunId = result.nextCursor;
+      cursor = result.nextCursor;
     }
   }
 
-  return { ensure, bind, prepareTerminal, poll, process };
+  return { ensure, start, bind, prepareTerminal, poll, process };
 }

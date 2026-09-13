@@ -15,6 +15,11 @@ function page({ pageSize = 50, pageToken } = {}) {
   return { page_size: pageSize, ...(pageToken ? { page_token: required(pageToken) } : {}) };
 }
 
+// The Feishu endpoint documentation defines these as synchronous HTTP 400
+// validation/card-construction rejections. They therefore prove the requested
+// write was not applied. Every other non-zero write response remains unknown.
+const CONCLUSIVE_WRITE_REJECTIONS = new Set([230001, 230099]);
+
 // Exactly one SDK call per operation: the core owns retry and effect ledgers.
 // Inject a client with a finite HTTP timeout and no transport retry interceptors.
 export function createFeishuChatClient({ client, timeoutMs = 15000, maxMediaBytes = 20 * 1024 * 1024 }) {
@@ -38,7 +43,8 @@ export function createFeishuChatClient({ client, timeoutMs = 15000, maxMediaByte
         if (typeof result?.[uploadKey] !== 'string' || !result[uploadKey]) throw new FeishuChatError('feishu_upload_unconfirmed', 'unknown');
         return result;
       }
-      if (result?.code !== 0) throw new FeishuChatError('feishu_api_rejected', write ? 'unknown' : 'failed', result?.code);
+      if (result?.code !== 0) throw new FeishuChatError('feishu_api_rejected',
+        write && !CONCLUSIVE_WRITE_REJECTIONS.has(result?.code) ? 'unknown' : 'failed', result?.code);
       return result.data;
     } catch (error) {
       if (error instanceof FeishuChatError) throw error;

@@ -7,6 +7,8 @@ import { createControlledStop } from '../src/core/controlled-stop.mjs';
 import { createExecutionFeedback } from '../src/core/execution-feedback.mjs';
 import { createFeishuAdapter } from '../src/channels/feishu/adapter.mjs';
 import { createFeishuChatClient } from '../src/channels/feishu/chat-client.mjs';
+import { createRuntime } from '../src/core/runtime.mjs';
+import { feedbackOperations } from '../src/storage/feedback.mjs';
 
 test('public progress exposes only completed assistant commentary and safe tool summaries', () => {
   let clock = 10;
@@ -93,6 +95,7 @@ function feedbackFixture() {
     inputMessageId: 'input', requesterOpenId: 'owner', generation: null, nativeThreadId: null, nativeTurnId: null,
     cursor: 0, version: 0, projection: { status: 'running', entries: [], jobId: 'run', omitted: false, stopAllowed: true, delivery: 'card' },
     desiredStatus: 'running', answer: null, cardMessageId: null, reactionId: null, cardTailId: null, typingTailId: null,
+    projectionVersion: 0, deliveredProjectionVersion: 0, typingCompletion: 'none', workPending: true,
     delivery: 'card', completion: 'pending', jobStatus: 'running', jobPayload: { messageId: 'input' } };
   const clone = value => structuredClone(value);
   const store = {
@@ -101,13 +104,17 @@ function feedbackFixture() {
     async bindFeedbackAttempt(input) { row.generation = input.generation; row.nativeThreadId = input.nativeThreadId; if (input.nativeTurnId) row.nativeTurnId = input.nativeTurnId; return clone(row); },
     async advanceFeedback(input) {
       assert.equal(input.expectedVersion, row.version);
-      row.cursor = input.cursor; row.version++; row.projection = clone(input.projection); row.desiredStatus = input.desiredStatus ?? row.desiredStatus;
+      row.cursor = input.cursor; row.version++; if (JSON.stringify(row.projection) !== JSON.stringify(input.projection)) row.projectionVersion++;
+      row.projection = clone(input.projection); row.desiredStatus = input.desiredStatus ?? row.desiredStatus;
       row.answer = input.answer === undefined ? row.answer : input.answer; row.delivery = input.delivery ?? row.delivery;
       row.completion = input.completion ?? row.completion;
+      row.workPending = input.workPending ?? row.workPending;
       for (const effect of input.effects ?? []) {
         const id = `effect-${++sequence}`;
-        effects.set(id, { id, kind: effect.kind, status: 'pending', payload: { ...clone(effect.payload), feedbackRunId: 'run', executionScope: '' } });
+        effects.set(id, { id, kind: effect.kind, status: 'pending', payload: { ...clone(effect.payload), feedbackRunId: 'run', executionScope: '',
+          ...(effect.lane === 'card' ? { feedbackProjectionVersion: row.projectionVersion } : {}) } });
         if (effect.lane === 'card') row.cardTailId = id; else row.typingTailId = id;
+        if (effect.kind === 'feedback_reaction_add') row.typingCompletion = 'pending';
       }
       return { ...clone(row), effects: [...effects.values()].slice(-((input.effects ?? []).length)) };
     },
@@ -116,8 +123,10 @@ function feedbackFixture() {
       for (const [lane, id] of [['card', row.cardTailId], ['typing', row.typingTailId]]) {
         const effect = effects.get(id); if (!effect) continue;
         if (effect.status === 'sent' && effect.kind === 'feedback_create') row.cardMessageId = effect.result.message_id;
-        if (effect.status === 'sent' && effect.kind === 'feedback_reaction_add') row.reactionId = effect.result.reaction_id;
-        if (effect.status === 'sent' && effect.kind === 'feedback_reaction_remove') row.reactionId = null;
+        if (effect.status === 'sent' && ['feedback_create','feedback_patch','feedback_post'].includes(effect.kind)) row.deliveredProjectionVersion = Math.max(row.deliveredProjectionVersion, effect.payload.feedbackProjectionVersion ?? 0);
+        if (effect.status === 'sent' && effect.kind === 'feedback_reaction_add') { row.reactionId = effect.result.reaction_id; row.typingCompletion = 'pending'; }
+        if (effect.status === 'sent' && effect.kind === 'feedback_reaction_remove') { row.reactionId = null; row.typingCompletion = 'removed'; }
+        if (effect.kind.startsWith('feedback_reaction_') && ['failed','unknown'].includes(effect.status)) row.typingCompletion = effect.status;
         if (lane === 'card' && effect.payload.feedbackTerminalStatus === row.desiredStatus) row.completion = { sent: 'delivered', failed: 'failed', unknown: 'unknown' }[effect.status] ?? row.completion;
       }
       return clone(row);
@@ -133,7 +142,7 @@ test('feedback uses one card from Typing through safe progress to same-card fina
   let clock = 100;
   const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app', now: () => ++clock });
   const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: { messageId: 'input' } };
-  await feedback.ensure(job);
+  await feedback.start(job);
   const initial = [...fixture.effects.values()];
   assert.deepEqual(initial.map(effect => effect.kind), ['feedback_create', 'feedback_reaction_add']);
   fixture.settle(initial[0].id, 'sent', { message_id: 'card' }); fixture.settle(initial[1].id, 'sent', { reaction_id: 'reaction' });
@@ -162,7 +171,7 @@ test('unknown card creation blocks only card final and never creates a fallback 
   const fixture = feedbackFixture();
   const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app' });
   const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: {} };
-  await feedback.ensure(job);
+  await feedback.start(job);
   const create = [...fixture.effects.values()][0];
   fixture.settle(create.id, 'unknown');
   const terminal = await feedback.prepareTerminal(job, null, '结果', 'completed');
@@ -176,7 +185,7 @@ test('explicit card failure chooses durable post fallback while preserving the c
   const fixture = feedbackFixture();
   const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app' });
   const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: {} };
-  await feedback.ensure(job);
+  await feedback.start(job);
   const create = [...fixture.effects.values()][0]; fixture.settle(create.id, 'failed');
   const answer = '回答🙂'.repeat(5000);
   const terminal = await feedback.prepareTerminal(job, null, answer, 'completed');
@@ -201,4 +210,111 @@ test('Feishu callback awaits durable handling within its budget and card patch i
   await chat.patchMessage({ cardMessageId: 'card', content: { schema: '2.0', body: { elements: [] } } });
   assert.equal(calls.length, 1); assert.equal(calls[0].method, 'patch');
   assert.equal(calls[0].request.path.message_id, 'card');
+});
+
+test('feedback SQL quotes cursor and an unbound archived attempt may roll over exactly once', async () => {
+  const sql = [];
+  const row = { run_id: 'run', connection_id: 'connection', conversation_id: 'chat', execution_scope: '', app_id: 'app',
+    input_message_id: null, requester_open_id: null, generation: 1, native_thread_id: 'old-thread', native_turn_id: null,
+    cursor: 0, version: 0, projection: '{}', projection_version: 0, delivered_projection_version: 0,
+    desired_status: 'running', answer: null, card_message_id: null, reaction_id: null, card_tail_id: null, typing_tail_id: null,
+    typing_completion: 'none', delivery: 'card', completion: 'pending', work_pending: 0, next_poll_at: 0 };
+  const db = { async execute(statement) {
+    sql.push(statement);
+    if (statement.includes('FROM bridge_feedback f JOIN')) return [[row]];
+    if (statement.includes('FROM bridge_attempts')) return [[{ generation: 2, native_thread_id: 'new-thread', native_turn_id: null }]];
+    if (statement.includes('UPDATE bridge_feedback SET generation')) { row.generation = 2; row.native_thread_id = 'new-thread'; return [{ affectedRows: 1 }]; }
+    throw new Error(`unexpected SQL: ${statement}`);
+  } };
+  const store = feedbackOperations({ read: fn => fn(db), write: fn => fn(db), insertOutbox: async () => {} });
+  const rolled = await store.bindFeedbackAttempt({ runId: 'run', generation: 2, nativeThreadId: 'new-thread' });
+  assert.equal(rolled.nativeThreadId, 'new-thread');
+  assert(sql.some(statement => statement.includes('f.`cursor` AS `cursor`')));
+  row.native_turn_id = 'bound-turn';
+  await assert.rejects(store.bindFeedbackAttempt({ runId: 'run', generation: 3, nativeThreadId: 'other-thread' }),
+    error => error.code === 'feedback_attempt_conflict');
+});
+
+test('pending card tail retains dirty progress and publishes it after the tail is sent', async () => {
+  const fixture = feedbackFixture();
+  const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app', now: () => 1000 });
+  const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: { messageId: 'input' } };
+  await feedback.start(job);
+  await feedback.bind(job, { generation: 1, nativeThreadId: 'thread', nativeTurnId: 'turn' });
+  fixture.events.push({ sequence: 1, payload: { method: 'item/completed', params: { threadId: 'thread', turnId: 'turn',
+    item: { id: 'c', type: 'agentMessage', phase: 'commentary', text: '最新进度' } } } });
+  await feedback.process(await fixture.store.getFeedbackByRun({ runId: 'run' }));
+  assert.equal([...fixture.effects.values()].filter(effect => effect.kind === 'feedback_patch').length, 0);
+  fixture.settle(fixture.row.cardTailId, 'sent', { message_id: 'card' });
+  await fixture.store.reconcileFeedback({ runId: 'run' });
+  await feedback.process(await fixture.store.getFeedbackByRun({ runId: 'run' }));
+  const patches = [...fixture.effects.values()].filter(effect => effect.kind === 'feedback_patch');
+  assert.equal(patches.length, 1); assert.match(JSON.stringify(patches[0].payload.content), /最新进度/);
+});
+
+test('a pre-start recovery scan cannot prevent the executor from starting visible feedback', async () => {
+  const fixture = feedbackFixture();
+  const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app', now: () => 1000 });
+  const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: { messageId: 'input' } };
+  await feedback.process(await fixture.store.getFeedbackByRun({ runId: 'run' }));
+  assert.equal(fixture.row.version, 1); assert.equal(fixture.effects.size, 0);
+  await feedback.start(job);
+  assert.deepEqual([...fixture.effects.values()].map(effect => effect.kind), ['feedback_create','feedback_reaction_add']);
+});
+
+test('late Typing confirmation is removed even after the final card was already prepared', async () => {
+  const fixture = feedbackFixture();
+  const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app' });
+  const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: { messageId: 'input' } };
+  await feedback.start(job);
+  const typing = fixture.row.typingTailId;
+  fixture.settle(fixture.row.cardTailId, 'sent', { message_id: 'card' });
+  await feedback.prepareTerminal(job, null, '最终结果');
+  fixture.settle(typing, 'sent', { reaction_id: 'reaction' });
+  await feedback.prepareTerminal(job, null, '最终结果');
+  assert([...fixture.effects.values()].some(effect => effect.kind === 'feedback_reaction_remove'));
+});
+
+test('ignored media finishes through the real runtime without making feedback visible', async () => {
+  const fixture = feedbackFixture(); let claimed = false, finished;
+  const job = { id: 'run', leaseToken: 'lease', connectionId: 'connection', conversationId: 'chat', executionScope: '',
+    payload: { messageId: 'input', event: { conversationType: 'group' } } };
+  Object.assign(fixture.store, {
+    claimJobs: async ({ kind }) => kind === 'agent' && !claimed ? (claimed = true, [job]) : [], claimOutbox: async () => [],
+    getSteerAttempt: async () => null, getAgentAttempt: async () => null, renewJob: async () => {},
+    listRetirableResources: async () => ({ items: [] }), finishJobWithOutbox: async input => { finished = input; },
+  });
+  const runtime = createRuntime({ config: { feishu: { connectionId: 'connection' }, codex: { steering: false }, routing: { groups: [] }, hooks: [] },
+    store: fixture.store, appId: 'app', codex: { status: () => ({ state: 'ready' }) }, chat: {},
+    media: { prepare: async () => ({ status: 'ignored', reason: 'group_media_ignored' }) } });
+  runtime.start();
+  try { for (let i = 0; i < 200 && !finished; i++) await new Promise(resolve => setTimeout(resolve, 5)); }
+  finally { await runtime.stop(); }
+  assert.equal(finished.result.status, 'input_ignored');
+  assert.equal(fixture.effects.size, 0);
+  fixture.row.jobStatus = 'succeeded'; fixture.row.jobResult = finished.result;
+  const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app', now: () => 1000 });
+  await feedback.process(await fixture.store.getFeedbackByRun({ runId: 'run' }));
+  assert.equal(fixture.row.workPending, false);
+});
+
+test('documented SDK rejection settles the runtime outbox failed and enables durable fallback', async () => {
+  const fixture = feedbackFixture();
+  const feedback = createExecutionFeedback({ store: fixture.store, connectionId: 'connection', appId: 'app' });
+  const job = { id: 'run', connectionId: 'connection', conversationId: 'chat', executionScope: '', payload: {} };
+  await feedback.start(job);
+  const create = [...fixture.effects.values()][0]; let claimed = false, settled;
+  Object.assign(fixture.store, {
+    claimJobs: async () => [], claimOutbox: async () => !claimed ? (claimed = true, [{ ...create, leaseToken: 'lease', conversationId: 'chat' }]) : [],
+    settleOutbox: async input => { settled = input; fixture.settle(input.id, input.status); }, getOutbox: async ({ id }) => structuredClone(fixture.effects.get(id)),
+  });
+  const chat = createFeishuChatClient({ client: { im: { v1: { message: { post: async () => ({ code: 230001, msg: 'invalid' }) } } } } });
+  const runtime = createRuntime({ config: { feishu: { connectionId: 'connection' }, codex: { steering: false }, routing: { groups: [] }, hooks: [] },
+    store: fixture.store, codex: { status: () => ({ state: 'ready' }) }, chat });
+  runtime.start();
+  try { for (let i = 0; i < 200 && !settled; i++) await new Promise(resolve => setTimeout(resolve, 5)); }
+  finally { await runtime.stop(); }
+  assert.equal(settled.status, 'failed');
+  await feedback.prepareTerminal(job, null, '结果');
+  assert([...fixture.effects.values()].some(effect => effect.kind === 'feedback_post'));
 });
