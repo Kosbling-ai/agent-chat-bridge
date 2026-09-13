@@ -92,3 +92,25 @@ test('real MySQL resource seals protect native and guidance references while out
     assert.ok(['resource_retired','retirement_conflict'].includes(bindingRace.find(value=>value.status==='rejected').reason.code));
   } finally { await store.close(); }
 });
+
+test('resource retirement waits for every feedback projection and typing reference', {
+  skip: !process.env.BRIDGE_TEST_PASSWORD, timeout: 30000,
+}, async () => {
+  const pool=createPoolFromEnvironment(refs);await migrate(pool);const store=await createMysqlStore({pool});
+  const scope={connectionId:'feedback-resources',conversationId:'chat'};
+  try {
+    const added=await store.enqueueJob({...scope,kind:'agent',idempotencyKey:'feedback',payload:{}});
+    const [job]=await store.claimJobs({kind:'agent',owner:'worker',leaseMs:300000});
+    const attempt=await store.beginAgentAttempt({...job,agentId:'codex'});
+    await store.bindAgentAttempt({...job,expectedGeneration:attempt.generation,nativeThreadId:'feedback-thread',nativeTurnId:'feedback-turn'});
+    await pool.execute(`INSERT INTO bridge_feedback (run_id,connection_id,conversation_id,execution_scope,app_id,projection,next_poll_at,created_at,updated_at)
+      VALUES (?,?,?,?,?,'{}',?,?,?)`,[job.id,scope.connectionId,scope.conversationId,'','synthetic',Date.now(),Date.now(),Date.now()]);
+    await store.finishJobWithOutbox(job);
+    let [row]=(await store.listRetirableResources({connectionId:scope.connectionId,kind:'output'})).items;
+    assert.equal(row.runId,added.id);assert.equal(row.outputRetirable,false);
+    await assert.rejects(store.sealResourceRetirement({runId:job.id,kind:'output'}),{code:'retirement_conflict'});
+    await pool.execute('UPDATE bridge_feedback SET completion=\'delivered\',work_pending=FALSE WHERE run_id=?',[job.id]);
+    [row]=(await store.listRetirableResources({connectionId:scope.connectionId,kind:'output'})).items;
+    assert.equal(row.outputRetirable,true);
+  } finally {await store.close();}
+});

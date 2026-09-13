@@ -17,9 +17,9 @@ export function resourceOperations({ read, write, now, decode }) {
     COALESCE(a.agent_id,s.agent_id) AS agent_id,
     (p.status='succeeded' AND NOT EXISTS (SELECT 1 FROM bridge_outbox o WHERE o.job_id=p.id
       AND (o.status<>'sent' OR o.cleanup_pending=1)) AND NOT EXISTS
-      (SELECT 1 FROM bridge_feedback f WHERE f.run_id=p.id AND f.completion IN ('pending','unknown'))) AS output_retirable,
+      (SELECT 1 FROM bridge_feedback f WHERE f.run_id=p.id AND f.work_pending=TRUE)) AS output_retirable,
     (p.status IN ${terminal} AND NOT EXISTS
-      (SELECT 1 FROM bridge_feedback f WHERE f.run_id=p.id AND f.completion IN ('pending','unknown')) AND (
+      (SELECT 1 FROM bridge_feedback f WHERE f.run_id=p.id AND f.work_pending=TRUE) AND (
       COALESCE(a.native_thread_id,s.native_thread_id) IS NULL OR (
         NOT EXISTS (SELECT 1 FROM bridge_sessions cs WHERE cs.connection_id=p.connection_id
           AND cs.native_thread_id=COALESCE(a.native_thread_id,s.native_thread_id))
