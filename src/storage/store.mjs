@@ -503,8 +503,8 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
     readRunEvents: (input)=>read(async(c)=>{const [rows]=await c.execute(`SELECT sequence,run_id,event_key,type,payload,created_at FROM bridge_run_events WHERE run_id=? AND sequence>? ORDER BY sequence LIMIT ${limit(input.limit)}`,[text(input.runId,36),input.afterSequence ?? 0]);return rows.map(decode);}),
     readPassiveContext: (input)=>read(async(c)=>{
       const take=limit(input.limit ?? 10);if(take>10)throw new StoreError('invalid_store_limit');
-      if(executionScope(input))return [];
-      if(!Number.isSafeInteger(input.fromOccurredAt)||!Number.isSafeInteger(input.throughOccurredAt)||input.fromOccurredAt<0||input.throughOccurredAt<input.fromOccurredAt)throw new StoreError('invalid_context_window');
+      if(!Number.isSafeInteger(input.fromOccurredAt)||!Number.isSafeInteger(input.throughOccurredAt)||input.fromOccurredAt<0||input.throughOccurredAt<0)throw new StoreError('invalid_context_window');
+      if(executionScope(input)||input.fromOccurredAt>input.throughOccurredAt)return [];
       const exclude=input.excludeMessageId === undefined ? '' : text(input.excludeMessageId);
       const [rows]=await c.execute(`SELECT sequence,id,message_id,payload,occurred_at FROM bridge_inbox
         WHERE connection_id=? AND conversation_id=? AND passive_context=TRUE AND context_run_id IS NULL
@@ -514,10 +514,26 @@ export async function createMysqlStore({ pool, operationTimeoutMs = 1800, onWrit
       return rows.reverse().map(decode);
     }),
     consumePassiveContext(input) { return write(async(c)=>{
-      if(executionScope(input))return {consumed:0};
+      const [connectionId,conversationId,requestedScope]=scope(input);
+      if(requestedScope)throw new StoreError('context_scope_conflict');
       if(!Array.isArray(input.sequences)||input.sequences.length<1||input.sequences.length>10||input.sequences.some(value=>!Number.isSafeInteger(Number(value))||Number(value)<1))throw new StoreError('invalid_context_sequences');
       const sequences=[...new Set(input.sequences.map(Number))];
-      const [result]=await c.execute(`UPDATE bridge_inbox SET context_run_id=? WHERE connection_id=? AND conversation_id=? AND passive_context=TRUE AND context_run_id IS NULL AND sequence IN (${sequences.map(()=>'?').join(',')})`,[text(input.runId,36),...chatScope(input),...sequences]);
+      const runId=text(input.runId,36),leaseToken=text(input.leaseToken,36),nativeThreadId=text(input.nativeThreadId),nativeTurnId=text(input.nativeTurnId);
+      if(!Number.isSafeInteger(input.generation)||input.generation<1)throw new StoreError('invalid_generation');
+      const [[job]]=await c.execute(`SELECT kind,connection_id,conversation_id,execution_scope,status,lease_token,lease_expires_at
+        FROM bridge_jobs WHERE id=? FOR UPDATE`,[runId]);
+      if(!job||job.kind!=='agent'||job.connection_id!==connectionId||job.conversation_id!==conversationId||job.execution_scope!==requestedScope
+        ||job.status!=='running'||job.lease_token!==leaseToken||Number(job.lease_expires_at)<=now())throw new StoreError('context_fence_conflict');
+      const [[attempt]]=await c.execute(`SELECT connection_id,conversation_id,execution_scope,agent_id,generation,native_thread_id,native_turn_id
+        FROM bridge_attempts WHERE job_id=? FOR UPDATE`,[runId]);
+      if(!attempt||attempt.connection_id!==connectionId||attempt.conversation_id!==conversationId||attempt.execution_scope!==requestedScope
+        ||Number(attempt.generation)!==input.generation||attempt.native_thread_id!==nativeThreadId||attempt.native_turn_id!==nativeTurnId)throw new StoreError('context_fence_conflict');
+      const [[session]]=await c.execute(`SELECT generation,native_thread_id,active_run_id FROM bridge_sessions
+        WHERE connection_id=? AND conversation_id=? AND execution_scope=? AND agent_id=? FOR UPDATE`,[connectionId,conversationId,requestedScope,attempt.agent_id]);
+      if(!session||Number(session.generation)!==input.generation||session.native_thread_id!==nativeThreadId||session.active_run_id!==runId)throw new StoreError('context_fence_conflict');
+      const [result]=await c.execute(`UPDATE bridge_inbox SET context_run_id=? WHERE connection_id=? AND conversation_id=?
+        AND passive_context=TRUE AND context_run_id IS NULL AND sequence IN (${sequences.map(()=>'?').join(',')})`,[runId,connectionId,conversationId,...sequences]);
+      if(result.affectedRows!==sequences.length)throw new StoreError('context_consumption_conflict');
       return {consumed:result.affectedRows};
     }); },
     excludeMessage(input) { return write(async(c)=>{await c.execute('INSERT INTO bridge_message_tombstones (connection_id,message_id,created_at) VALUES (?,?,?) ON DUPLICATE KEY UPDATE message_id=message_id',[text(input.connectionId,128),text(input.messageId),now()]);return {excluded:true};}); },

@@ -193,16 +193,18 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId });
         const throughOccurredAt = Number(payload.event?.occurredAt ?? job.createdAt);
         const context = job.executionScope ? [] : await store.readPassiveContext({ ...scope(job.conversationId,job.executionScope),
-          fromOccurredAt: Math.max(0,throughOccurredAt-2*60*60*1000),throughOccurredAt,
+          fromOccurredAt: Math.max(0,Date.now()-2*60*60*1000),throughOccurredAt,
           excludeMessageId: payload.messageId,limit:10 });
-        const contextEntries = context.map(item => { const event = parse(item.payload); return { event, text: extractMessageText(event) }; }).filter(item => item.text);
-        const inputText = payload.event ? buildConversationPrompt({ event: payload.event, text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: contextEntries, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }) : promptText;
+        const selectedContext = context.map(item => { const event = parse(item.payload); return { sequence:Number(item.sequence),event,text:extractMessageText(event) }; }).filter(item => item.text);
+        const inputText = payload.event ? buildConversationPrompt({ event: payload.event, text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text, context: selectedContext, newThread, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) }) : promptText;
         rpcPhase = 'turn_admission';
         const result = await codex.startTurn({ threadId: attempt.nativeThreadId, input: [{ type: 'text', text: inputText }], clientUserMessageId: job.id });
         if (!result.turn?.id) throw Object.assign(new Error('invalid_turn_result'), { outcome: 'unknown' });
         attempt.nativeTurnId = result.turn.id;
         await store.bindAgentAttempt({ id: job.id, leaseToken: job.leaseToken, expectedGeneration: attempt.generation, nativeThreadId: attempt.nativeThreadId, nativeTurnId: attempt.nativeTurnId });
-        if (context.length) await store.consumePassiveContext({ ...scope(job.conversationId,job.executionScope), runId: job.id, sequences: context.map(item=>Number(item.sequence)) });
+        if (selectedContext.length) await store.consumePassiveContext({ ...scope(job.conversationId,job.executionScope), runId: job.id,
+          leaseToken:job.leaseToken,generation:attempt.generation,nativeThreadId:attempt.nativeThreadId,nativeTurnId:attempt.nativeTurnId,
+          sequences:selectedContext.map(item=>item.sequence) });
       }
       rpcPhase = 'observe_turn';
       const turn = await awaitTurn(job, attempt, attempt.nativeTurnId);

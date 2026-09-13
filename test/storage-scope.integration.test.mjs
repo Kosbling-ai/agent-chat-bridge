@@ -18,9 +18,11 @@ test('execution scope isolates admission, steering, ownership and bounded passiv
     await assert.rejects(store.enqueueJob({...base,executionScope:'system:beta',idempotencyKey:'alpha'}),{code:'job_conflict'});
     const claimed=await store.claimJobs({kind:'agent',owner:'worker',leaseMs:5000,limit:10});
     const byId=new Map(claimed.map(row=>[row.id,row]));
+    let humanAttempt;
     for(const [job,thread] of [[human,'thread-human'],[alpha,'thread-alpha'],[beta,'thread-beta']]){
       const row=byId.get(job.id);const attempt=await store.beginAgentAttempt({id:row.id,leaseToken:row.leaseToken,agentId:'codex'});
       await store.bindAgentAttempt({id:row.id,leaseToken:row.leaseToken,expectedGeneration:attempt.generation,nativeThreadId:thread,nativeTurnId:`turn-${thread}`});
+      if(job.id===human.id)humanAttempt={...attempt,nativeThreadId:thread,nativeTurnId:`turn-${thread}`};
     }
     assert.equal((await store.getSession({connectionId:'scope',conversationId:'chat',agentId:'codex'})).nativeThreadId,'thread-human');
     assert.equal((await store.getSession({connectionId:'scope',conversationId:'chat',executionScope:'system:alpha',agentId:'codex'})).nativeThreadId,'thread-alpha');
@@ -38,10 +40,18 @@ test('execution scope isolates admission, steering, ownership and bounded passiv
     await store.acceptInbound({...inbound,eventKey:'future',messageId:'future',occurredAt:clock+1});
     const context=await store.readPassiveContext({connectionId:'scope',conversationId:'chat',fromOccurredAt:clock-1000,throughOccurredAt:clock,excludeMessageId:'m-11',limit:10});
     assert.deepEqual(context.map(row=>row.messageId),Array.from({length:10},(_,index)=>`m-${index+1}`));
+    assert.deepEqual(await store.readPassiveContext({connectionId:'scope',conversationId:'chat',fromOccurredAt:clock+1,throughOccurredAt:clock,limit:10}),[]);
     const selected=context.filter((_,index)=>index%2===0);
-    assert.equal((await store.consumePassiveContext({connectionId:'scope',conversationId:'chat',runId:human.id,sequences:selected.map(row=>Number(row.sequence))})).consumed,5);
+    const consume={connectionId:'scope',conversationId:'chat',runId:human.id,leaseToken:byId.get(human.id).leaseToken,
+      generation:Number(humanAttempt.generation),nativeThreadId:humanAttempt.nativeThreadId,nativeTurnId:humanAttempt.nativeTurnId,sequences:selected.map(row=>Number(row.sequence))};
+    await assert.rejects(store.consumePassiveContext({...consume,leaseToken:'00000000-0000-0000-0000-000000000000'}),{code:'context_fence_conflict'});
+    await assert.rejects(store.consumePassiveContext({...consume,generation:Number(humanAttempt.generation)+1}),{code:'context_fence_conflict'});
+    assert.equal((await store.consumePassiveContext(consume)).consumed,5);
     const remaining=await store.readPassiveContext({connectionId:'scope',conversationId:'chat',fromOccurredAt:clock-1000,throughOccurredAt:clock,excludeMessageId:'m-11',limit:10});
     assert.ok(selected.every(used=>remaining.every(row=>row.sequence!==used.sequence)));
     assert.deepEqual(await store.readPassiveContext({connectionId:'scope',conversationId:'chat',executionScope:'system:alpha',fromOccurredAt:0,throughOccurredAt:clock,limit:10}),[]);
+    await store.retryJob({id:human.id,leaseToken:byId.get(human.id).leaseToken,terminal:true,errorCode:'test_terminal'});
+    const late=await store.acceptInbound({...inbound,eventKey:'ctx-late',messageId:'m-late',occurredAt:clock});
+    await assert.rejects(store.consumePassiveContext({...consume,sequences:[Number(late.sequence)]}),{code:'context_fence_conflict'});
   }finally{await store.close();}
 });
