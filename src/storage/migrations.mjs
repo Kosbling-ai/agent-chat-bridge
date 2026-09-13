@@ -64,7 +64,7 @@ function mismatch() { throw new StoreError('schema_definition_mismatch'); }
 function normalized(value) { return value == null ? null : String(value).toLowerCase(); }
 function sameColumn(actual, expected) {
   return actual && normalized(actual.column_type) === expected.type && actual.is_nullable === (expected.nullable ? 'YES' : 'NO')
-    && normalized(actual.column_default) === normalized(expected.defaultValue)
+    && actual.column_default === expected.defaultValue
     && normalized(actual.character_set_name) === expected.charset && normalized(actual.collation_name) === expected.collation
     && normalized(actual.extra) === expected.extra && normalized(actual.generation_expression ?? '') === expected.generation;
 }
@@ -97,7 +97,9 @@ async function verifyColumns(connection, table, expected) {
   for (const row of rows) if (!expected[row.column_name] || !sameColumn(row,expected[row.column_name])) mismatch();
 }
 async function verifyTable(connection, table, columns, keys) {
-  if (!await tableExists(connection,table)) mismatch();
+  const [[definition]] = await connection.execute(`SELECT ENGINE AS engine,TABLE_COLLATION AS table_collation FROM information_schema.tables
+    WHERE table_schema=DATABASE() AND table_name=? AND table_type='BASE TABLE'`,[table]);
+  if (!definition || normalized(definition.engine) !== 'innodb' || normalized(definition.table_collation) !== 'utf8mb4_bin') mismatch();
   await verifyColumns(connection,table,columns);
   const [all] = await connection.execute(`SELECT DISTINCT INDEX_NAME AS index_name FROM information_schema.statistics
     WHERE table_schema=DATABASE() AND table_name=?`, [table]);
@@ -105,13 +107,13 @@ async function verifyTable(connection, table, columns, keys) {
   for (const [name, expected] of Object.entries(keys)) if (!sameIndex(await index(connection,table,name),expected)) mismatch();
 }
 function generatedExpression(value) {
-  return String(value ?? '').toLowerCase().replace(/`/g,'').replace(/_utf8mb4/g,'').replace(/\u0000/g,'0').replace(/\\/g,'').replace(/\s+/g,'');
+  return String(value ?? '').toLowerCase().replace(/`/g,'').replace(/_utf8mb4/g,'').replace(/\s+/g,'');
 }
 async function verifyRotationIdentity(connection) {
   const row = await column(connection,'bridge_session_rotations','rotation_identity');
   if (!row || normalized(row.column_type) !== 'binary(32)' || row.is_nullable !== 'YES' || row.column_default != null
       || row.character_set_name != null || row.collation_name != null || normalized(row.extra) !== 'stored generated'
-      || generatedExpression(row.generation_expression) !== generatedExpression("unhex(sha2(concat(connection_id,'\0',conversation_id,'\0',execution_scope,'\0',agent_id,'\0',idempotency_key),256))")) mismatch();
+      || generatedExpression(row.generation_expression) !== "unhex(sha2(concat(connection_id,\\'\\\\0\\',conversation_id,\\'\\\\0\\',execution_scope,\\'\\\\0\\',agent_id,\\'\\\\0\\',idempotency_key),256))") mismatch();
 }
 
 async function verifyV2(connection) {
