@@ -95,7 +95,8 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
     const effects = [];
     const nextProjectionVersion = Number(row.projectionVersion) + (changed ? 1 : 0);
     if (row.cardMessageId && tail?.status === 'sent' && nextProjectionVersion > Number(row.deliveredProjectionVersion)) {
-      effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `progress:${nextProjectionVersion}`,
+      effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: 'progress', projectionBound: true,
+        requireUndeliveredProjection: true,
         payload: { cardMessageId: row.cardMessageId, content: renderExecutionCard(projection) } });
     }
     return store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor, projection, effects,
@@ -147,37 +148,41 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
     let delivery = row.delivery;
     if (row.cardMessageId && cardTail?.status === 'sent') {
       try {
-        effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `terminal:${status}:card`,
+        effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `terminal:${status}:card`, projectionBound: true,
           payload: { cardMessageId: row.cardMessageId, content: renderExecutionCard(projection, answer), feedbackTerminalStatus: status } });
       } catch (error) {
         if (error.message !== 'card final answer exceeds budget') throw error;
         delivery = 'fallback'; projection.delivery = 'fallback';
-        effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `terminal:${status}:fallback-card`,
+        effects.push({ lane: 'card', kind: 'feedback_patch', effectKey: `terminal:${status}:fallback-card`, projectionBound: true,
           payload: { cardMessageId: row.cardMessageId, content: renderExecutionCard(projection), feedbackTerminalStatus: status } });
         for (const [index, content] of splitFallbackPosts(answer).entries()) effects.push({ lane: 'card', kind: 'feedback_post',
-          effectKey: `terminal:${status}:post:${index}`, fromLaneBase: index === 0,
+          effectKey: `terminal:${status}:post:${index}`, projectionBound: true, fromLaneBase: index === 0,
           payload: { kind: 'post', content, feedbackTerminalStatus: status } });
       }
     } else if (cardTail?.status === 'failed') {
       delivery = 'fallback'; projection.delivery = 'fallback';
       for (const [index, content] of splitFallbackPosts(answer).entries()) effects.push({ lane: 'card', kind: 'feedback_post',
-        effectKey: `terminal:${status}:post:${index}`, afterFailedTail: index === 0,
+        effectKey: `terminal:${status}:post:${index}`, projectionBound: true, afterFailedTail: index === 0,
         payload: { kind: 'post', content, feedbackTerminalStatus: status } });
     } else if (!row.cardTailId) {
       try {
-        effects.push({ lane: 'card', kind: 'feedback_create', effectKey: `terminal:${status}:create`,
+        effects.push({ lane: 'card', kind: 'feedback_create', effectKey: `terminal:${status}:create`, projectionBound: true,
           payload: { kind: 'interactive', content: renderExecutionCard(projection, answer), feedbackTerminalStatus: status } });
       } catch (error) {
         if (error.message !== 'card final answer exceeds budget') throw error;
         delivery = 'fallback'; projection.delivery = 'fallback';
         for (const [index, content] of splitFallbackPosts(answer).entries()) effects.push({ lane: 'card', kind: 'feedback_post',
-          effectKey: `terminal:${status}:post:${index}`, payload: { kind: 'post', content, feedbackTerminalStatus: status } });
+          effectKey: `terminal:${status}:post:${index}`, projectionBound: true,
+          payload: { kind: 'post', content, feedbackTerminalStatus: status } });
       }
     }
     if (!effects.some(effect => effect.lane === 'card')) {
+      const blockedUnknown = existingTail?.status === 'unknown';
+      if (blockedUnknown) log('error', 'execution_feedback', 'unknown', { code: 'feedback_terminal_delivery_unknown' });
       await store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor: row.cursor, projection,
-        desiredStatus: status, answer, delivery, effects, nextPollAt: now() + 100 });
-      return { enabled: true, predecessorId: null, pending: true };
+        desiredStatus: status, answer, delivery, completion: blockedUnknown ? 'unknown' : row.completion,
+        effects, nextPollAt: now() + 100 });
+      return { enabled: true, predecessorId: null, pending: !blockedUnknown };
     }
     const updated = await store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor: row.cursor,
       projection, desiredStatus: status, answer, delivery, effects, nextPollAt: now() + 1000 });
@@ -186,6 +191,7 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
 
   async function process(row) {
     try {
+      const scheduledEpisode = row.workPending === true;
       row = await store.reconcileFeedback({ runId: row.runId });
       if (!row.cardTailId && row.desiredStatus === 'running') {
         await store.advanceFeedback({ runId: row.runId, expectedVersion: row.version, cursor: row.cursor,
@@ -195,6 +201,18 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
       }
       row = await reconcileTyping(row);
       row = await projectNative(row);
+      const cardTail = await effectStatus(store, row.cardTailId);
+      const cardTailPayload = parse(cardTail?.payload);
+      const exhaustedTerminalPost = terminal(row.desiredStatus) && row.completion === 'failed'
+        && cardTail?.kind === 'feedback_post' && cardTailPayload?.feedbackTerminalStatus === row.desiredStatus;
+      const unknownTerminalTail = terminal(row.desiredStatus) && row.completion === 'unknown'
+        && cardTail?.status === 'unknown' && cardTailPayload?.feedbackTerminalStatus === row.desiredStatus;
+      if (exhaustedTerminalPost && scheduledEpisode) {
+        log('error', 'execution_feedback', 'failed', { code: 'feedback_terminal_delivery_failed' });
+      }
+      if (unknownTerminalTail && scheduledEpisode) {
+        log('error', 'execution_feedback', 'unknown', { code: 'feedback_terminal_delivery_unknown' });
+      }
       if (row.jobStatus === 'failed' && !terminal(row.desiredStatus)) {
         const status = row.nativeTurnId && row.jobErrorCode === 'agent_turn_failed' ? 'failed' : 'failed';
         await prepareTerminal({ id: row.runId, connectionId: row.connectionId, conversationId: row.conversationId,
@@ -203,7 +221,7 @@ export function createExecutionFeedback({ store, connectionId, appId = '', now =
       } else if (row.jobStatus === 'succeeded' && row.jobResult?.deferred === true && !terminal(row.desiredStatus)) {
         await prepareTerminal({ id: row.runId, connectionId: row.connectionId, conversationId: row.conversationId,
           executionScope: row.executionScope, payload: row.jobPayload }, null, '', 'deferred');
-      } else if (terminal(row.desiredStatus) && ['pending','failed'].includes(row.completion)) {
+      } else if (!exhaustedTerminalPost && terminal(row.desiredStatus) && ['pending','failed'].includes(row.completion)) {
         await prepareTerminal({ id: row.runId, connectionId: row.connectionId, conversationId: row.conversationId,
           executionScope: row.executionScope, payload: row.jobPayload }, row.nativeThreadId ? { generation: row.generation,
           nativeThreadId: row.nativeThreadId, nativeTurnId: row.nativeTurnId } : null, row.answer ?? '', row.desiredStatus);

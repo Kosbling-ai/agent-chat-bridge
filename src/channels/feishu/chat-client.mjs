@@ -43,11 +43,15 @@ export function createFeishuChatClient({ client, timeoutMs = 15000, maxMediaByte
         if (typeof result?.[uploadKey] !== 'string' || !result[uploadKey]) throw new FeishuChatError('feishu_upload_unconfirmed', 'unknown');
         return result;
       }
-      if (result?.code !== 0) throw new FeishuChatError('feishu_api_rejected',
-        write && !CONCLUSIVE_WRITE_REJECTIONS.has(result?.code) ? 'unknown' : 'failed', result?.code);
+      if (result?.code !== 0) throw new FeishuChatError('feishu_api_rejected', write ? 'unknown' : 'failed', result?.code);
       return result.data;
     } catch (error) {
       if (error instanceof FeishuChatError) throw error;
+      const status = Number(error?.response?.status);
+      const platformCode = Number(error?.response?.data?.code);
+      if (write && status === 400 && Number.isInteger(platformCode) && CONCLUSIVE_WRITE_REJECTIONS.has(platformCode)) {
+        throw new FeishuChatError('feishu_api_rejected', 'failed', platformCode);
+      }
       // A connection loss or timeout does not prove a write failed remotely.
       throw new FeishuChatError('feishu_transport_error', write ? 'unknown' : 'failed');
     } finally { clearTimeout(timer); }

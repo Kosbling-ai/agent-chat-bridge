@@ -168,13 +168,16 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
         if (!row) throw new StoreError('feedback_not_found');
         if (Number(row.version) !== Number(input.expectedVersion)) throw new StoreError('feedback_version_conflict');
         if (!Number.isSafeInteger(Number(input.cursor)) || Number(input.cursor) < Number(row.cursor)) throw new StoreError('invalid_feedback_cursor');
-        const nextProjection = projection(input.projection ?? row.projection, runId);
-        const projectionChanged = json(nextProjection) !== json(row.projection);
-        const projectionVersion = row.projectionVersion + (projectionChanged ? 1 : 0);
+        const currentProjection = projection(row.projection, runId);
+        const nextProjection = projection(input.projection ?? currentProjection, runId);
         const desiredStatus = input.desiredStatus ?? row.desiredStatus;
         if (!['running','completed','failed','interrupted','retrying','deferred'].includes(desiredStatus)) throw new StoreError('invalid_feedback_status');
         const answer = input.answer === undefined ? row.answer : input.answer == null ? null : String(input.answer);
         if (answer != null && Buffer.byteLength(answer) > 1024 * 1024) throw new StoreError('feedback_answer_too_large');
+        // projectionVersion is the version of the complete public card snapshot,
+        // including the terminal answer that is rendered outside projection JSON.
+        const snapshotChanged = json(nextProjection) !== json(currentProjection) || answer !== row.answer;
+        const projectionVersion = row.projectionVersion + (snapshotChanged ? 1 : 0);
         const completion = input.completion ?? row.completion;
         if (!['pending','delivered','failed','unknown'].includes(completion)) throw new StoreError('invalid_feedback_completion');
         const delivery = input.delivery ?? row.delivery;
@@ -188,7 +191,15 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
           const allowed = effect.lane === 'card'
             ? ['feedback_create','feedback_patch','feedback_post'] : ['feedback_reaction_add','feedback_reaction_remove','feedback_post'];
           if (!allowed.includes(effect.kind)) throw new StoreError('invalid_feedback_effect');
-          const effectKey = required(effect.effectKey, 180);
+          const baseEffectKey = required(effect.effectKey, 150);
+          if (effect.projectionBound != null && effect.projectionBound !== true) throw new StoreError('invalid_feedback_effect');
+          if (effect.requireUndeliveredProjection != null && effect.requireUndeliveredProjection !== true) throw new StoreError('invalid_feedback_effect');
+          if (effect.requireUndeliveredProjection === true && effect.projectionBound !== true) throw new StoreError('invalid_feedback_effect');
+          // A repeated/reordered native event may produce a projector event but
+          // no normalized projection change. It advances the native cursor only;
+          // it must not reserve the next real projection's idempotency key.
+          if (effect.requireUndeliveredProjection === true && projectionVersion <= row.deliveredProjectionVersion) continue;
+          const effectKey = effect.projectionBound === true ? `${baseEffectKey}:v${projectionVersion}` : baseEffectKey;
           let predecessorId = effect.lane === 'card' ? cardTailId : typingTailId;
           if (effect.fromLaneBase === true) predecessorId = laneBase[effect.lane];
           if (effect.afterFailedTail === true) {
@@ -262,10 +273,24 @@ export function feedbackOperations({ read, write, now = Date.now, insertOutbox }
           }
         }
         const cardTail = effects.get(row.cardTailId);
-        const cardRecoverable = row.desiredStatus === 'running' && (Boolean(row.cardTailId) || row.workPending) && cardTail?.status !== 'unknown'
-          || cardTail?.status === 'failed' || cardPending
-          || cardTail?.status === 'sent' && row.projectionVersion > deliveredProjectionVersion;
-        const workPending = Boolean(cardRecoverable || typingPending || typingCompletion === 'pending');
+        const cardPayload = parse(cardTail?.payload);
+        const terminalTail = terminalStatus => cardPayload?.feedbackTerminalStatus === terminalStatus;
+        let cardActionable = false;
+        if (row.desiredStatus === 'running') {
+          cardActionable = !row.cardTailId ? row.workPending
+            : cardTail?.status !== 'unknown';
+        } else if (terminalTail(row.desiredStatus)) {
+          if (['pending','running'].includes(cardTail?.status)) cardActionable = true;
+          else if (cardTail?.status === 'failed') cardActionable = cardTail.kind !== 'feedback_post';
+        } else if (cardTail?.status === 'unknown') {
+          completion = 'unknown';
+        } else if (cardTail?.status === 'failed') {
+          cardActionable = true;
+        } else if (!row.cardTailId || cardTail?.status === 'sent') {
+          cardActionable = true;
+        }
+        if (cardTail?.status === 'sent' && row.projectionVersion > deliveredProjectionVersion) cardActionable = true;
+        const workPending = Boolean(cardActionable || typingPending || typingCompletion === 'pending');
         await c.execute(`UPDATE bridge_feedback SET card_message_id=?,reaction_id=?,delivered_projection_version=?,typing_completion=?,
           completion=?,work_pending=?,next_poll_at=?,updated_at=? WHERE run_id=?`,
           [cardMessageId,reactionId,deliveredProjectionVersion,typingCompletion,completion,workPending ? 1 : 0,now(),now(),row.runId]);
