@@ -61,7 +61,7 @@ function publicRow(row) {
 
 const feedbackColumns = `f.run_id,f.connection_id,f.conversation_id,f.execution_scope,f.app_id,
   f.input_message_id,f.requester_open_id,f.generation,f.native_thread_id,f.native_turn_id,
-  f.\`cursor\` AS cursor,f.version,f.projection,f.desired_status,f.answer,f.card_message_id,f.reaction_id,
+  f.\`cursor\` AS \`cursor\`,f.version,f.projection,f.desired_status,f.answer,f.card_message_id,f.reaction_id,
   f.card_tail_id,f.typing_tail_id,f.delivery,f.completion,f.next_poll_at,f.created_at,f.updated_at`;
 
 /** Feedback storage shares the Store writer fence and the existing bridge_outbox. */

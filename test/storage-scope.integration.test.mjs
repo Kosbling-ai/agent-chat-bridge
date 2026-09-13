@@ -43,9 +43,9 @@ test('execution scope isolates admission, steering, ownership and bounded passiv
     assert.deepEqual(await store.readPassiveContext({connectionId:'scope',conversationId:'chat',fromOccurredAt:clock+1,throughOccurredAt:clock,limit:10}),[]);
     const selected=context.filter((_,index)=>index%2===0);
     const consume={connectionId:'scope',conversationId:'chat',runId:human.id,leaseToken:byId.get(human.id).leaseToken,
-      generation:Number(humanAttempt.generation),nativeThreadId:humanAttempt.nativeThreadId,nativeTurnId:humanAttempt.nativeTurnId,sequences:selected.map(row=>Number(row.sequence))};
+      generation:humanAttempt.generation,nativeThreadId:humanAttempt.nativeThreadId,nativeTurnId:humanAttempt.nativeTurnId,sequences:selected.map(row=>Number(row.sequence))};
     await assert.rejects(store.consumePassiveContext({...consume,leaseToken:'00000000-0000-0000-0000-000000000000'}),{code:'context_fence_conflict'});
-    await assert.rejects(store.consumePassiveContext({...consume,generation:Number(humanAttempt.generation)+1}),{code:'context_fence_conflict'});
+    await assert.rejects(store.consumePassiveContext({...consume,generation:String(Number(humanAttempt.generation)+1)}),{code:'context_fence_conflict'});
     assert.equal((await store.consumePassiveContext(consume)).consumed,5);
     const remaining=await store.readPassiveContext({connectionId:'scope',conversationId:'chat',fromOccurredAt:clock-1000,throughOccurredAt:clock,excludeMessageId:'m-11',limit:10});
     assert.ok(selected.every(used=>remaining.every(row=>row.sequence!==used.sequence)));
