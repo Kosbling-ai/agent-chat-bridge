@@ -15,8 +15,13 @@ const eventually = async (predicate, milliseconds = 2000) => {
   }
   assert.fail('condition did not become true');
 };
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
 
-async function nodeFixture(t, { stubborn = false } = {}) {
+async function nodeFixture(t, { stubborn = false, silent = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'codex-lifecycle-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const bin = join(directory, 'codex-fixture');
@@ -26,7 +31,7 @@ ${stubborn ? "process.on('SIGTERM', () => {});" : ''}
 const input = readline.createInterface({ input: process.stdin });
 input.on('line', line => {
   const message = JSON.parse(line);
-  if (!Object.hasOwn(message, 'id')) return;
+  if (!Object.hasOwn(message, 'id') || ${silent}) return;
   const result = message.method === 'initialize' ? { capabilities: {} }
     : message.method === 'thread/read' ? { thread: { id: message.params.threadId, turns: [] } }
       : { method: message.method, child: process.pid };
@@ -168,7 +173,7 @@ test('reservation and durable activity prevent idle; shutdown cancels rebuild sl
   assert.equal(lifecycle.status().state, 'stopped');
 });
 
-test('a receipt reservation racing the durable idle query waits for close then wakes one child', async () => {
+test('a reservation cancels an in-flight idle query without closing or replacing its ready child', async () => {
   const callbacks = []; const counters = { created: 0, closed: 0 };
   let queryEntered; const entered = new Promise(resolve => { queryEntered = resolve; });
   let finishQuery;
@@ -179,14 +184,159 @@ test('a receipt reservation racing the durable idle query waits for close then w
   });
   await lifecycle.initialize();
   await entered;
-  assert.equal(lifecycle.status().state, 'idle_closing');
+  assert.equal(lifecycle.status().state, 'ready');
+  assert.equal(lifecycle.status().transition, 'idle_check');
   const release = lifecycle.reserve('receipt-before-claim');
-  const wake = lifecycle.ensureReady();
-  finishQuery(false);
-  await wake;
-  assert.equal(counters.closed, 1);
-  assert.equal(counters.created, 2);
+  await lifecycle.ensureReady();
+  finishQuery(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(counters.closed, 0);
+  assert.equal(counters.created, 1);
   assert.equal(lifecycle.status().state, 'ready');
   release();
   await lifecycle.close();
+});
+
+test('R1 real child stays alive when reservation cancels unresolved durable idle check', async t => {
+  const fixture = await nodeFixture(t);
+  const entered = deferred(); const query = deferred();
+  let created = 0; let closed = 0;
+  const lifecycle = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH },
+    idleMs: 20, closeGraceMs: 20, idleCheckTimeoutMs: 500, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    isDurablyBusy: () => { entered.resolve(); return query.promise; },
+    adapterFactory: (options, dependencies) => createCodexAdapter(options, { ...dependencies, spawnProcess(...args) {
+      created++; const child = spawn(...args); child.once('close', () => { closed++; }); return child;
+    } }),
+  });
+  try {
+    await lifecycle.initialize();
+    await entered.promise;
+    const release = lifecycle.reserve('known-stop-or-reconcile');
+    await lifecycle.ensureReady();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(created, 1);
+    assert.equal(closed, 0);
+    assert.equal(lifecycle.status().state, 'ready');
+    release();
+  } finally { query.resolve(true); await lifecycle.close(); }
+});
+
+test('new work waits once idle close owns the real child, then wakes one replacement', async t => {
+  const fixture = await nodeFixture(t, { stubborn: true });
+  let created = 0;
+  const lifecycle = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH }, idleMs: 15,
+    closeGraceMs: 80, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    adapterFactory: (options, dependencies) => createCodexAdapter(options, { ...dependencies, spawnProcess(...args) {
+      created++; return spawn(...args);
+    } }),
+  });
+  await lifecycle.initialize();
+  await eventually(() => lifecycle.status().state === 'idle_closing');
+  const release = lifecycle.reserve('wake-during-confirmed-close');
+  const wake = lifecycle.ensureReady();
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(created, 1, 'replacement cannot spawn while old close is unconfirmed');
+  await wake;
+  assert.equal(created, 2);
+  assert.equal(lifecycle.status().state, 'ready');
+  release();
+  await lifecycle.close();
+});
+
+test('R2 durable busy and errors use bounded independent recheck intervals', async t => {
+  const fixture = await nodeFixture(t);
+  const busyQueries = [];
+  const busy = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH }, idleMs: 20,
+    idleBusyRecheckMs: 40, closeGraceMs: 20, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    isDurablyBusy: async () => { busyQueries.push(Date.now()); return true; },
+  });
+  await busy.initialize();
+  const busyLastActivity = busy.status().lastActivity;
+  await eventually(() => busyQueries.length >= 3);
+  assert.ok(busyQueries.slice(1).every((time, index) => time - busyQueries[index] >= 30), JSON.stringify(busyQueries));
+  assert.equal(busy.status().lastActivity, busyLastActivity, 'durable busy does not fake native activity');
+  await busy.close();
+
+  const errorQueries = []; let warnings = 0;
+  const failing = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH }, idleMs: 20,
+    idleErrorRecheckMs: 50, closeGraceMs: 20, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    isDurablyBusy: async () => { errorQueries.push(Date.now()); throw new Error('fixture'); },
+    log: (level, operation) => { if (level === 'warning' && operation === 'codex_idle_check') warnings++; },
+  });
+  await failing.initialize();
+  const errorLastActivity = failing.status().lastActivity;
+  await eventually(() => errorQueries.length >= 3);
+  assert.ok(errorQueries.slice(1).every((time, index) => time - errorQueries[index] >= 40), JSON.stringify(errorQueries));
+  assert.equal(warnings, 1, 'one degraded episode is logged across bounded retries');
+  assert.equal(failing.status().lastActivity, errorLastActivity, 'durable errors do not fake native activity');
+  await failing.close();
+});
+
+test('R3 close actively cancels a spawned child blocked in initialize', async t => {
+  const fixture = await nodeFixture(t, { silent: true });
+  let child; let firstSignalAt;
+  const lifecycle = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH }, idleMs: 1000,
+    rpcTimeoutMs: 800, closeGraceMs: 20, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    adapterFactory: (options, dependencies) => createCodexAdapter(options, { ...dependencies, spawnProcess(...args) {
+      child = spawn(...args);
+      const kill = child.kill.bind(child);
+      child.kill = signal => { firstSignalAt ??= Date.now(); return kill(signal); };
+      return child;
+    } }),
+  });
+  const initialization = lifecycle.initialize().catch(error => error.code);
+  await eventually(() => Boolean(child));
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const closeAt = Date.now();
+  await lifecycle.close();
+  assert.ok(firstSignalAt - closeAt < 150, `first signal delay: ${firstSignalAt - closeAt}ms`);
+  assert.ok(Date.now() - closeAt < 250, `close duration: ${Date.now() - closeAt}ms`);
+  assert.equal(await initialization, 'codex_lifecycle_stopping');
+});
+
+test('R4 each generation fault during idle check counts once and exhausts the budget', async t => {
+  const fixture = await nodeFixture(t);
+  let activeChild; let queryCount = 0;
+  const pendingQueries = [];
+  const lifecycle = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH }, idleMs: 15,
+    closeGraceMs: 20, stableResetMs: 1000, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    isDurablyBusy: () => { queryCount++; const query = deferred(); pendingQueries.push(query); return query.promise; },
+    adapterFactory: (options, dependencies) => createCodexAdapter(options, { ...dependencies, spawnProcess(...args) {
+      activeChild = spawn(...args); return activeChild;
+    } }),
+  });
+  try {
+    await lifecycle.initialize();
+    for (let failure = 1; failure <= 5; failure++) {
+      await eventually(() => queryCount === failure);
+      activeChild.kill('SIGKILL');
+      if (failure < 5) {
+        await eventually(() => lifecycle.status().generation === failure + 1 && lifecycle.status().state === 'ready');
+        assert.equal(lifecycle.status().retryAttempt, failure);
+      } else await eventually(() => lifecycle.status().state === 'failed');
+    }
+    assert.equal(lifecycle.status().generation, 5);
+    assert.equal(lifecycle.status().retryAttempt, 5);
+  } finally { pendingQueries.forEach(query => query.resolve(true)); await lifecycle.close().catch(() => {}); }
+});
+
+test('stable ready window resets the generation failure budget', async t => {
+  const fixture = await nodeFixture(t);
+  let activeChild;
+  const lifecycle = createCodexLifecycle({ bin: fixture.bin, cwd: fixture.directory, env: { PATH: process.env.PATH }, idleMs: 1000,
+    closeGraceMs: 20, stableResetMs: 40, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    adapterFactory: (options, dependencies) => createCodexAdapter(options, { ...dependencies, spawnProcess(...args) {
+      activeChild = spawn(...args); return activeChild;
+    } }),
+  });
+  try {
+    await lifecycle.initialize();
+    activeChild.kill('SIGKILL');
+    await eventually(() => lifecycle.status().generation === 2 && lifecycle.status().state === 'ready');
+    assert.equal(lifecycle.status().retryAttempt, 1);
+    await eventually(() => lifecycle.status().retryAttempt === 0);
+    activeChild.kill('SIGKILL');
+    await eventually(() => lifecycle.status().generation === 3 && lifecycle.status().state === 'ready');
+    assert.equal(lifecycle.status().retryAttempt, 1);
+  } finally { await lifecycle.close(); }
 });

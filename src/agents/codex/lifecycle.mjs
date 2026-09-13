@@ -25,10 +25,7 @@ function positive(value, fallback, maximum) {
   return result;
 }
 
-/**
- * Owns the sole physical Codex adapter. Runtime admission remains a D2 concern:
- * callers must synchronously reserve before their first await, then release in finally.
- */
+/** Owns the sole physical adapter. D2 callers reserve before their first await. */
 export function createCodexLifecycle(options, dependencies = {}) {
   const adapterFactory = dependencies.adapterFactory ?? createCodexAdapter;
   const isDurablyBusy = dependencies.isDurablyBusy ?? (async () => false);
@@ -39,74 +36,94 @@ export function createCodexLifecycle(options, dependencies = {}) {
   const clearTimer = dependencies.clearTimeout ?? clearTimeout;
   const sleep = dependencies.sleep ?? wait;
   if (typeof adapterFactory !== 'function' || typeof isDurablyBusy !== 'function'
-      || typeof eventSink !== 'function' || typeof now !== 'function') {
-    throw lifecycleError('invalid_codex_lifecycle_options');
-  }
+      || typeof eventSink !== 'function' || typeof now !== 'function') throw lifecycleError('invalid_codex_lifecycle_options');
   const idleMs = positive(options?.idleMs, 60000, 24 * 60 * 60 * 1000);
+  const idleBusyRecheckMs = positive(options?.idleBusyRecheckMs, 5000, 60 * 60 * 1000);
+  const idleErrorRecheckMs = positive(options?.idleErrorRecheckMs, 15000, 60 * 60 * 1000);
+  const idleCheckTimeoutMs = positive(options?.idleCheckTimeoutMs, 5000, 30000);
   const stableResetMs = positive(options?.stableResetMs, 60000, 24 * 60 * 60 * 1000);
   const rebuildDelaysMs = options?.rebuildDelaysMs ?? [1000, 2000, 4000, 8000, 16000];
   if (!Array.isArray(rebuildDelaysMs) || rebuildDelaysMs.length !== 5
       || rebuildDelaysMs.some(value => !Number.isSafeInteger(value) || value < 0 || value > 300000)) {
     throw lifecycleError('invalid_codex_lifecycle_options');
   }
-  const adapterOptions = {
-    ...options,
-    rpcTimeoutMs: options?.rpcTimeoutMs ?? 120000,
-    shutdownGraceMs: options?.closeGraceMs ?? options?.shutdownGraceMs ?? 5000,
-  };
-  for (const key of ['idleMs', 'stableResetMs', 'rebuildDelaysMs', 'closeGraceMs']) delete adapterOptions[key];
+  const adapterOptions = { ...options, rpcTimeoutMs: options?.rpcTimeoutMs ?? 120000,
+    shutdownGraceMs: options?.closeGraceMs ?? options?.shutdownGraceMs ?? 5000 };
+  for (const key of ['idleMs', 'idleBusyRecheckMs', 'idleErrorRecheckMs', 'idleCheckTimeoutMs',
+    'stableResetMs', 'rebuildDelaysMs', 'closeGraceMs']) delete adapterOptions[key];
 
   let state = 'idle';
   let adapter;
   let generation = 0;
+  let currentGeneration;
   let failures = 0;
   let lastActivity = now();
-  let startFlight;
+  let transitionTail = Promise.resolve();
+  let transitionKind = 'none';
+  let wakeFlight;
+  let idleFlight;
+  let idleOwner;
   let adapterCloseFlight;
   let idleTimer;
   let stableTimer;
   let shutdownFlight;
+  let idleErrorEpisode = false;
   let stopping = false;
   const reservations = new Set();
-  const rebuildAbort = new AbortController();
+  const transitionAbort = new AbortController();
 
   function lifecycle(level, operation, status, code) {
     try { Promise.resolve(log(level, operation, status, code ? { code } : {})).catch(() => {}); } catch { /* observers cannot own lifecycle */ }
   }
-  async function emit(kind, value, childGeneration) {
-    if (childGeneration !== generation || stopping) return;
-    try { await eventSink({ kind, generation: childGeneration, value }); }
+  async function emit(kind, value, record) {
+    if (record !== currentGeneration || record.instance !== adapter || stopping) return;
+    try { await eventSink({ kind, generation: record.id, value }); }
     catch {
       lifecycle('error', 'codex_lifecycle_sink', 'failed', 'codex_lifecycle_sink_failed');
       throw lifecycleError('codex_lifecycle_sink_failed', { outcome: 'unknown' });
     }
   }
+  function enqueueTransition(kind, operation) {
+    const execute = async () => {
+      transitionKind = kind;
+      try { return await operation(); }
+      finally { if (transitionKind === kind) transitionKind = 'none'; }
+    };
+    const run = transitionTail.then(execute, execute);
+    transitionTail = run.catch(() => {});
+    return run;
+  }
   function clearIdleTimer() { if (idleTimer) clearTimer(idleTimer); idleTimer = undefined; }
   function clearStableTimer() { if (stableTimer) clearTimer(stableTimer); stableTimer = undefined; }
-  function scheduleStableReset(childGeneration) {
+  function cancelIdleCheck() {
+    clearIdleTimer();
+    if (idleOwner && idleOwner.phase !== 'closing') {
+      idleOwner.cancelled = true;
+      idleOwner.controller.abort();
+    }
+  }
+  function scheduleStableReset(record) {
     clearStableTimer();
     stableTimer = setTimer(() => {
       stableTimer = undefined;
-      if (!stopping && state === 'ready' && childGeneration === generation) failures = 0;
+      if (!stopping && record === currentGeneration && record.readyEver && !record.failureCounted
+          && record.instance === adapter && adapter?.status().state === 'ready') failures = 0;
     }, stableResetMs);
     stableTimer?.unref?.();
   }
-  function scheduleIdle() {
+  function scheduleIdle(explicitDelay) {
     clearIdleTimer();
-    if (stopping || state !== 'ready' || reservations.size || !adapter) return;
-    const delay = Math.max(1, idleMs - Math.max(0, now() - lastActivity));
-    idleTimer = setTimer(() => { idleTimer = undefined; void retireIdle(); }, delay);
+    if (stopping || state !== 'ready' || reservations.size || !adapter || idleFlight) return;
+    const delay = explicitDelay ?? Math.max(1, idleMs - Math.max(0, now() - lastActivity));
+    idleTimer = setTimer(() => { idleTimer = undefined; startIdleTransition(); }, delay);
     idleTimer?.unref?.();
   }
-  function noteActivity() {
-    lastActivity = now();
-    scheduleIdle();
-  }
+  function noteActivity() { lastActivity = now(); scheduleIdle(); }
   function reserve(label = 'native') {
     if (stopping || state === 'stopping' || state === 'stopped') throw lifecycleError('codex_lifecycle_stopping');
     const token = { label, released: false };
     reservations.add(token);
-    clearIdleTimer();
+    cancelIdleCheck();
     return () => {
       if (token.released) return;
       token.released = true;
@@ -114,50 +131,69 @@ export function createCodexLifecycle(options, dependencies = {}) {
       scheduleIdle();
     };
   }
+  function recordFailure(record) {
+    if (record !== currentGeneration || record.failureCounted) return false;
+    record.failureCounted = true;
+    failures++;
+    return true;
+  }
   async function closeAdapter(target = adapter) {
     if (!target) return;
-    if (target !== adapter) { await target.close(); return; }
-    if (!adapterCloseFlight) {
-      adapterCloseFlight = Promise.resolve().then(() => target.close()).then(() => {
+    if (!adapterCloseFlight || adapterCloseFlight.target !== target) {
+      const flight = Promise.resolve().then(() => target.close()).then(() => {
         if (adapter === target) adapter = undefined;
+        if (currentGeneration?.instance === target) currentGeneration = undefined;
       });
+      adapterCloseFlight = { target, flight };
     }
-    try { await adapterCloseFlight; } finally { adapterCloseFlight = undefined; }
+    const owned = adapterCloseFlight;
+    try { await owned.flight; }
+    finally { if (adapterCloseFlight === owned) adapterCloseFlight = undefined; }
   }
   function makeAdapter() {
-    const childGeneration = ++generation;
+    const record = { id: ++generation, instance: undefined, readyEver: false, failureCounted: false };
     const instance = adapterFactory(adapterOptions, {
       onNotification: message => {
-        if (childGeneration !== generation || instance !== adapter || stopping) return undefined;
+        if (record !== currentGeneration || record.instance !== adapter || stopping) return undefined;
         noteActivity();
-        return emit('notification', message, childGeneration);
+        return emit('notification', message, record);
       },
       onFault: event => {
-        if (childGeneration !== generation || instance !== adapter || stopping) return undefined;
-        const wasReady = state === 'ready';
-        clearIdleTimer();
+        if (record !== currentGeneration || record.instance !== adapter || stopping) return undefined;
+        recordFailure(record);
+        cancelIdleCheck();
         clearStableTimer();
         state = 'rebuilding';
-        if (wasReady) failures++;
-        const delivered = emit('fault', event, childGeneration);
+        const delivered = emit('fault', event, record);
         queueRebuild();
         return delivered;
       },
       log,
     });
+    record.instance = instance;
+    currentGeneration = record;
     adapter = instance;
-    return { instance, childGeneration };
+    return record;
+  }
+  async function closeForReplacement() {
+    if (!adapter) return;
+    try { await closeAdapter(); }
+    catch {
+      state = 'failed';
+      lifecycle('error', 'codex_rebuild', 'failed', 'codex_close_unconfirmed');
+      throw lifecycleError('codex_close_unconfirmed', { outcome: 'unknown' });
+    }
   }
   async function recover() {
+    cancelIdleCheck();
+    if (stopping) throw lifecycleError('codex_lifecycle_stopping');
+    if (state === 'failed') throw lifecycleError('codex_lifecycle_failed', { outcome: 'unknown' });
+    if (currentGeneration?.readyEver && !currentGeneration.failureCounted && adapter?.status().state === 'ready') {
+      state = 'ready';
+      return;
+    }
+    await closeForReplacement();
     while (!stopping) {
-      if (adapter) {
-        try { await closeAdapter(); }
-        catch {
-          state = 'failed';
-          lifecycle('error', 'codex_rebuild', 'failed', 'codex_close_unconfirmed');
-          throw lifecycleError('codex_close_unconfirmed', { outcome: 'unknown' });
-        }
-      }
       if (failures >= rebuildDelaysMs.length) {
         state = 'failed';
         lifecycle('error', 'codex_rebuild', 'failed', 'codex_rebuild_exhausted');
@@ -165,32 +201,28 @@ export function createCodexLifecycle(options, dependencies = {}) {
       }
       if (failures) {
         state = 'rebuilding';
-        try { await sleep(rebuildDelaysMs[Math.min(failures - 1, rebuildDelaysMs.length - 1)], rebuildAbort.signal); }
+        try { await sleep(rebuildDelaysMs[Math.min(failures - 1, rebuildDelaysMs.length - 1)], transitionAbort.signal); }
         catch (reason) { if (stopping) throw lifecycleError('codex_lifecycle_stopping'); throw reason; }
       } else state = 'starting';
       if (stopping) throw lifecycleError('codex_lifecycle_stopping');
-      const { instance, childGeneration } = makeAdapter();
+      const record = makeAdapter();
       try {
-        await instance.start();
-        if (stopping || instance !== adapter || childGeneration !== generation) {
-          await closeAdapter(instance);
+        await record.instance.start();
+        if (stopping || record !== currentGeneration || record.instance !== adapter) {
+          await closeAdapter(record.instance);
           throw lifecycleError('codex_lifecycle_stopping');
         }
+        record.readyEver = true;
         state = 'ready';
         lastActivity = now();
-        scheduleStableReset(childGeneration);
+        scheduleStableReset(record);
         scheduleIdle();
         lifecycle('info', 'codex_rebuild', 'succeeded');
         return;
       } catch (reason) {
+        recordFailure(record);
         if (stopping) throw lifecycleError('codex_lifecycle_stopping');
-        failures++;
-        try { await closeAdapter(instance); }
-        catch {
-          state = 'failed';
-          lifecycle('error', 'codex_rebuild', 'failed', 'codex_close_unconfirmed');
-          throw lifecycleError('codex_close_unconfirmed', { outcome: 'unknown' });
-        }
+        await closeForReplacement();
         if (failures >= rebuildDelaysMs.length) {
           state = 'failed';
           lifecycle('error', 'codex_rebuild', 'failed', 'codex_rebuild_exhausted');
@@ -201,59 +233,122 @@ export function createCodexLifecycle(options, dependencies = {}) {
     throw lifecycleError('codex_lifecycle_stopping');
   }
   function queueRebuild() {
-    if (stopping || state === 'failed') return startFlight;
-    if (!startFlight) {
-      startFlight = recover().finally(() => { startFlight = undefined; });
-      startFlight.catch(() => {});
+    if (stopping || state === 'failed') return wakeFlight;
+    if (!wakeFlight) {
+      const operation = enqueueTransition('wake', recover);
+      let wrapped;
+      wrapped = operation.finally(() => { if (wakeFlight === wrapped) wakeFlight = undefined; });
+      wakeFlight = wrapped;
+      wrapped.catch(() => {});
     }
-    return startFlight;
+    return wakeFlight;
   }
   async function ensureReady() {
     if (stopping || state === 'stopping' || state === 'stopped') throw lifecycleError('codex_lifecycle_stopping');
     if (state === 'failed') throw lifecycleError('codex_lifecycle_failed', { outcome: 'unknown' });
-    if (state === 'ready' && adapter?.status().state === 'ready') return;
+    if (currentGeneration?.readyEver && !currentGeneration.failureCounted
+        && adapter?.status().state === 'ready' && state === 'ready') {
+      if (idleOwner && idleOwner.phase !== 'closing') cancelIdleCheck();
+      return;
+    }
+    if (idleOwner?.phase === 'closing' && idleFlight) {
+      await idleFlight;
+      return ensureReady();
+    }
     await queueRebuild();
     if (state !== 'ready') throw lifecycleError('codex_lifecycle_failed', { outcome: 'unknown' });
   }
-  async function retireIdle() {
-    if (stopping || state !== 'ready' || reservations.size || !adapter) { scheduleIdle(); return; }
-    const current = adapter;
-    const childGeneration = generation;
-    const facts = current.status();
-    if (facts.pendingRequests || facts.queuedNotifications) { scheduleIdle(); return; }
-    state = 'idle_closing';
-    let busy = true;
-    try { busy = await isDurablyBusy(); }
-    catch {
-      lifecycle('warning', 'codex_idle_check', 'degraded', 'codex_activity_unavailable');
-    }
-    if (stopping) return;
-    if (busy || reservations.size || current !== adapter || childGeneration !== generation
-        || current.status().pendingRequests || current.status().queuedNotifications) {
-      state = 'ready';
-      scheduleIdle();
-      return;
-    }
-    clearStableTimer();
-    try {
-      await closeAdapter(current);
-      state = 'idle';
-      lifecycle('info', 'codex_idle_close', 'succeeded');
-    } catch {
-      state = 'failed';
-      lifecycle('error', 'codex_idle_close', 'failed', 'codex_close_unconfirmed');
-    }
+  function boundedBusyCheck(signal) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (callback, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimer(timer);
+        transitionAbort.signal.removeEventListener('abort', aborted);
+        signal.removeEventListener('abort', cancelled);
+        callback(value);
+      };
+      const aborted = () => finish(reject, lifecycleError('codex_lifecycle_stopping'));
+      const cancelled = () => finish(reject, lifecycleError('codex_idle_check_cancelled'));
+      const timer = setTimer(() => finish(reject, lifecycleError('codex_idle_check_timeout', { outcome: 'unknown' })), idleCheckTimeoutMs);
+      transitionAbort.signal.addEventListener('abort', aborted, { once: true });
+      signal.addEventListener('abort', cancelled, { once: true });
+      Promise.resolve().then(isDurablyBusy).then(
+        value => typeof value === 'boolean' ? finish(resolve, value) : finish(reject, lifecycleError('codex_activity_invalid', { outcome: 'unknown' })),
+        () => finish(reject, lifecycleError('codex_activity_unavailable', { outcome: 'unknown' })),
+      );
+    });
+  }
+  function startIdleTransition() {
+    if (stopping || state !== 'ready' || reservations.size || !adapter || idleFlight) return;
+    const owner = { phase: 'queued', cancelled: false, controller: new AbortController(), record: currentGeneration, instance: adapter };
+    idleOwner = owner;
+    let retryDelay;
+    let shouldRetry = false;
+    const operation = enqueueTransition('idle', async () => {
+      if (stopping || state !== 'ready' || reservations.size || owner.cancelled
+          || owner.record !== currentGeneration || owner.instance !== adapter) return;
+      const initial = owner.instance.status();
+      if (initial.state !== 'ready' || initial.pendingRequests || initial.queuedNotifications) {
+        shouldRetry = true; retryDelay = idleBusyRecheckMs; return;
+      }
+      owner.phase = 'checking';
+      let busy;
+      try { busy = await boundedBusyCheck(owner.controller.signal); }
+      catch {
+        if (stopping) return;
+        if (owner.cancelled) { shouldRetry = state === 'ready'; return; }
+        if (!idleErrorEpisode) lifecycle('warning', 'codex_idle_check', 'degraded', 'codex_activity_unavailable');
+        idleErrorEpisode = true;
+        shouldRetry = true; retryDelay = idleErrorRecheckMs; return;
+      }
+      idleErrorEpisode = false;
+      if (stopping || owner.cancelled || reservations.size || owner.record !== currentGeneration
+          || owner.instance !== adapter || state !== 'ready') {
+        shouldRetry = !stopping && state === 'ready';
+        return;
+      }
+      const current = owner.instance.status();
+      if (busy || current.state !== 'ready' || current.pendingRequests || current.queuedNotifications) {
+        shouldRetry = true; retryDelay = idleBusyRecheckMs; return;
+      }
+      owner.phase = 'closing';
+      state = 'idle_closing';
+      clearStableTimer();
+      try {
+        await closeAdapter(owner.instance);
+        if (!stopping && idleOwner === owner) {
+          state = 'idle';
+          lifecycle('info', 'codex_idle_close', 'succeeded');
+        }
+      } catch {
+        if (!stopping && idleOwner === owner) {
+          state = 'failed';
+          lifecycle('error', 'codex_idle_close', 'failed', 'codex_close_unconfirmed');
+        }
+        throw lifecycleError('codex_close_unconfirmed', { outcome: 'unknown' });
+      }
+    });
+    let wrapped;
+    wrapped = operation.finally(() => {
+      if (idleOwner === owner) idleOwner = undefined;
+      if (idleFlight === wrapped) idleFlight = undefined;
+      if (shouldRetry && !stopping) scheduleIdle(retryDelay);
+    });
+    idleFlight = wrapped;
+    wrapped.catch(() => {});
   }
   async function invoke(method, params) {
     const release = reserve(`rpc:${method}`);
     try {
       await ensureReady();
+      const record = currentGeneration;
       const current = adapter;
-      const childGeneration = generation;
-      const result = await current[method](params);
-      if (current !== adapter || childGeneration !== generation) throw lifecycleError('codex_generation_changed', { outcome: 'unknown' });
+      const value = await current[method](params);
+      if (record !== currentGeneration || current !== adapter) throw lifecycleError('codex_generation_changed', { outcome: 'unknown' });
       noteActivity();
-      return result;
+      return value;
     } finally { release(); }
   }
 
@@ -262,16 +357,13 @@ export function createCodexLifecycle(options, dependencies = {}) {
     ensureReady,
     reserve,
     noteActivity,
-    status: () => ({
-      state,
-      connected: state === 'ready' && adapter?.status().state === 'ready',
-      acceptingNew: state === 'ready',
-      generation,
-      reservations: reservations.size,
-      retryAttempt: failures,
-      lastActivity,
-      ...(adapter ? { adapter: adapter.status() } : {}),
-    }),
+    status: () => ({ state,
+      connected: state === 'ready' && currentGeneration?.readyEver && !currentGeneration.failureCounted
+        && adapter?.status().state === 'ready',
+      acceptingNew: state === 'ready', generation, reservations: reservations.size,
+      retryAttempt: failures, lastActivity,
+      transition: idleOwner?.phase === 'checking' ? 'idle_check' : transitionKind,
+      ...(adapter ? { adapter: adapter.status() } : {}) }),
     startThread(params = {}) { return invoke('startThread', params); },
     resumeThread(params) { return invoke('resumeThread', params); },
     readThread(params) { return invoke('readThread', params); },
@@ -282,12 +374,20 @@ export function createCodexLifecycle(options, dependencies = {}) {
       if (shutdownFlight) return shutdownFlight;
       stopping = true;
       state = 'stopping';
-      clearIdleTimer();
+      cancelIdleCheck();
+      if (idleOwner) idleOwner.cancelled = true;
       clearStableTimer();
-      rebuildAbort.abort();
+      transitionAbort.abort();
+      const proactiveClose = adapter ? closeAdapter(adapter) : Promise.resolve();
       shutdownFlight = (async () => {
-        try { await startFlight; } catch { /* cancelled rebuild */ }
-        await closeAdapter();
+        const results = await Promise.allSettled([proactiveClose, transitionTail]);
+        if (adapter) {
+          try { await closeAdapter(); } catch (reason) { results.push({ status: 'rejected', reason }); }
+        }
+        if (results.some(result => result.status === 'rejected')) {
+          state = 'failed';
+          throw lifecycleError('codex_close_unconfirmed', { outcome: 'unknown' });
+        }
         state = 'stopped';
       })();
       return shutdownFlight;
