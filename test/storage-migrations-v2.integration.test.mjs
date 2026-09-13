@@ -20,8 +20,20 @@ function databasePool(name){
   return createPoolFromEnvironment(refs,{...process.env,BRIDGE_TEST_DATABASE:name});
 }
 
-test('002 upgrades legacy rows, resumes partial DDL and refuses active writers or ledger drift',{skip:!enabled,timeout:30000},async()=>{
+async function createDatabase(admin,name){
+  await admin.query(`CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin`);
+  const pool=databasePool(name);await legacy(pool);return pool;
+}
+async function assertRejectedWithoutLedger(pool){
+  await assert.rejects(migrate(pool),{code:'schema_definition_mismatch'});
+  const [[row]]=await pool.query('SELECT COUNT(*) AS total FROM bridge_schema_migrations WHERE version=2');
+  assert.equal(Number(row.total),0);
+}
+
+test('002 upgrades legacy rows, resumes every DDL boundary and rejects wrong definitions',{skip:!enabled,timeout:60000},async()=>{
   const root=createPoolFromEnvironment(refs);
+  let rootClosed=false;
+  try {
   await legacy(root);
   const id=randomUUID();
   await root.execute(`INSERT INTO bridge_jobs (id,kind,connection_id,conversation_id,hook_id,idempotency_key,payload_hash,payload,next_attempt_at,created_at,updated_at)
@@ -35,16 +47,39 @@ test('002 upgrades legacy rows, resumes partial DDL and refuses active writers o
   assert.deepEqual(await assertSchemaCurrent(root),{version:2});
   const store=await createMysqlStore({pool:root});
   await assert.rejects(migrate(root),{code:'migration_writer_busy'});
-  await store.close();
+  await store.close();rootClosed=true;
 
   const admin=databasePool(process.env.BRIDGE_TEST_DATABASE);
-  await admin.query('CREATE DATABASE bridge_partial CHARACTER SET utf8mb4 COLLATE utf8mb4_bin');
-  const partial=databasePool('bridge_partial');await legacy(partial);
   const v2=await readFile(new URL('../src/storage/migrations/002-execution-scope.sql',import.meta.url),'utf8');
-  for(const statement of v2.split(';').map(value=>value.trim()).filter(Boolean).slice(0,5))await partial.query(statement);
-  assert.equal((await migrate(partial)).applied,true);assert.deepEqual(await assertSchemaCurrent(partial),{version:2});await partial.end();
+  const statements=v2.split(';').map(value=>value.trim()).filter(Boolean);
+  for(let interruptedAfter=0;interruptedAfter<=statements.length;interruptedAfter++){
+    const partial=await createDatabase(admin,`bridge_partial_${interruptedAfter}`);
+    for(const statement of statements.slice(0,interruptedAfter))await partial.query(statement);
+    assert.equal((await migrate(partial)).applied,true);
+    assert.deepEqual(await assertSchemaCurrent(partial),{version:2});await partial.end();
+  }
+
+  const badScope=await createDatabase(admin,'bridge_bad_scope');
+  await badScope.query("ALTER TABLE bridge_jobs ADD COLUMN execution_scope VARCHAR(64) NOT NULL DEFAULT '' AFTER conversation_id");
+  await assertRejectedWithoutLedger(badScope);await badScope.end();
+
+  const badGenerated=await createDatabase(admin,'bridge_bad_generated');
+  for(const statement of statements.slice(0,12))await badGenerated.query(statement);
+  await badGenerated.query('ALTER TABLE bridge_session_rotations ADD COLUMN rotation_identity BINARY(32) NULL');
+  await assertRejectedWithoutLedger(badGenerated);await badGenerated.end();
+
+  const badUnique=await createDatabase(admin,'bridge_bad_unique');
+  for(const statement of statements)await badUnique.query(statement);
+  await badUnique.query('ALTER TABLE bridge_stop_intents DROP INDEX stop_exact_turn, ADD KEY stop_exact_turn (run_id,generation,native_turn_id)');
+  await assertRejectedWithoutLedger(badUnique);await badUnique.end();
+
+  const badDefault=await createDatabase(admin,'bridge_bad_default');
+  for(const statement of statements)await badDefault.query(statement);
+  await badDefault.query('ALTER TABLE bridge_feedback ALTER COLUMN work_pending SET DEFAULT 0');
+  await assertRejectedWithoutLedger(badDefault);await badDefault.end();
 
   await admin.query('CREATE DATABASE bridge_drift CHARACTER SET utf8mb4 COLLATE utf8mb4_bin');
   const drift=databasePool('bridge_drift');await legacy(drift);await drift.execute("UPDATE bridge_schema_migrations SET checksum=? WHERE version=1",['0'.repeat(64)]);
   await assert.rejects(migrate(drift),{code:'schema_version_mismatch'});await drift.end();await admin.end();
+  } finally { if(!rootClosed)await root.end(); }
 });
