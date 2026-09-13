@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractFinalAnswer, buildCodexForwardPrompt, buildConversationPrompt } from '../src/core/format.mjs';
+import { extractFinalAnswer, buildCodexForwardPrompt, buildConversationPrompt, buildSystemRunPrompt } from '../src/core/format.mjs';
 import * as legacy from './fixtures/legacy-format.mjs';
 
 test('final selection matches frozen production functions on identical native items', () => {
@@ -31,5 +31,12 @@ test('prompt integration preserves private cloud permission identity and separat
   assert.match(group, /群名称：Fixture group/);
   assert.match(group, /群消息 来自 other（open_id=other）/);
   assert.match(group, /提到你的消息 来自 human（open_id=human）/);
+  for (const newThread of [false,true]) {
+    const allowedGroup=buildConversationPrompt({event:{...event,conversationType:'group'},text:'current',newThread,outboxDir:'/synthetic/group-outbox'});
+    assert.match(allowedGroup,/回发文件目录：\/synthetic\/group-outbox/);
+    assert.match(allowedGroup,/回答结束后不得继续/);
+  }
+  const system=buildSystemRunPrompt({text:'scheduled',executionNamespace:'daily',conversationId:'chat',outboxDir:'/synthetic/system-outbox'});
+  assert.match(system,/任务命名空间：daily/);assert.match(system,/回发文件目录：\/synthetic\/system-outbox/);assert.match(system,/回答结束后不得继续/);
   assert.equal(buildConversationPrompt({ text: 'unchanged cron' }), 'unchanged cron');
 });

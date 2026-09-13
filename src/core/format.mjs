@@ -65,6 +65,16 @@ function isGroupMessage(message) {
 
 export { extractFinalAnswer, codexMessageText, buildCodexForwardPrompt };
 
+export function appendOutputPublicationPrompt(prompt, outboxDir) {
+  if (!outboxDir) return prompt;
+  return `${prompt}\n\n回发文件目录：${outboxDir}\n回发文件发布约定：结束本轮回答前必须完成并关闭回发目录中的文件；回答结束后不得继续由后台任务或持有的文件句柄写入这些产物。`;
+}
+
+export function buildSystemRunPrompt({ text, executionNamespace, conversationId, outboxDir }) {
+  const prompt = ['【系统任务】', executionNamespace ? `任务命名空间：${executionNamespace}` : '', `投递 chat_id：${conversationId}`, text].filter(Boolean).join('\n');
+  return appendOutputPublicationPrompt(prompt,outboxDir);
+}
+
 export function buildConversationPrompt({ event, text, context = [], newThread = false, group = {}, outboxDir }) {
   if (!event) return text; // Trusted background run prompt is already complete.
   const groupChat = event.conversationType !== 'p2p';
@@ -73,11 +83,11 @@ export function buildConversationPrompt({ event, text, context = [], newThread =
     senderName: event.actor?.name ?? '', senderOpenId: event.actor?.openId ?? '',
     recentPrompts: context.map(item => ({ prompt: item.text, senderName: item.event?.actor?.name ?? '', senderOpenId: item.event?.actor?.openId ?? '' })),
   });
-  if (!groupChat && outboxDir) sourcePrompt += '\n\n回发文件发布约定：结束本轮回答前必须完成并关闭回发目录中的文件；回答结束后不得继续由后台任务或持有的文件句柄写入这些产物。';
-  if (!newThread) return sourcePrompt;
+  if (!newThread) return appendOutputPublicationPrompt(sourcePrompt,outboxDir);
   if (groupChat) {
-    if (!group.name && !group.description) return sourcePrompt;
-    return ['【飞书群聊上下文】', group.name ? `群名称：${group.name}` : '', group.description ? `群介绍：${group.description}` : '', `chat_id：${event.conversationId}`, '说明：这是本 Codex 会话绑定的飞书群，后续群成员 @ 机器人都会延续这个会话。'].filter(Boolean).join('\n') + '\n\n' + sourcePrompt;
+    const prompt = !group.name && !group.description ? sourcePrompt
+      : ['【飞书群聊上下文】', group.name ? `群名称：${group.name}` : '', group.description ? `群介绍：${group.description}` : '', `chat_id：${event.conversationId}`, '说明：这是本 Codex 会话绑定的飞书群，后续群成员 @ 机器人都会延续这个会话。'].filter(Boolean).join('\n') + '\n\n' + sourcePrompt;
+    return appendOutputPublicationPrompt(prompt,outboxDir);
   }
-  return ['【飞书私聊会话】', `chat_id：${event.conversationId}`, event.actor?.openId ? `对方 open_id：${event.actor.openId}` : '', outboxDir ? `回发文件目录：${outboxDir}` : ''].filter(Boolean).join('\n') + '\n\n' + sourcePrompt;
+  return appendOutputPublicationPrompt(['【飞书私聊会话】', `chat_id：${event.conversationId}`, event.actor?.openId ? `对方 open_id：${event.actor.openId}` : ''].filter(Boolean).join('\n') + '\n\n' + sourcePrompt,outboxDir);
 }

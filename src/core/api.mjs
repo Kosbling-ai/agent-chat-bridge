@@ -74,7 +74,7 @@ export function createApi({ config, store, chat, tokens }) {
       const conversationType = configuredGroup ? 'group' : await store.getConversationType({ connectionId, conversationId: input.conversationId });
       if (!['p2p','group'].includes(conversationType)) throw new ApiError('conversation_type_unknown', 422);
       const idempotencyKey = identifier(`api:${client.id}:${input.idempotencyKey}`, 255);
-      const result = await store.enqueueJob({ connectionId, conversationId: input.conversationId, executionScope, kind: 'agent', idempotencyKey, payload: { text: input.text, source: 'api', callerId: client.id, conversationType,
+      const result = await store.enqueueJob({ connectionId, conversationId: input.conversationId, executionScope, kind: 'agent', idempotencyKey, payload: { text: input.text, source: 'api', callerId: client.id,
         ...(input.executionNamespace === undefined ? {} : { executionNamespace: input.executionNamespace }) } });
       return { status: 202, body: { id: result.id, duplicate: result.duplicate } };
     }

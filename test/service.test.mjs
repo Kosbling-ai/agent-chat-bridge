@@ -90,7 +90,7 @@ test('run API derives caller-bound execution scopes while preserving real chat a
   const first={conversationId:'chat',idempotencyKey:'daily',executionNamespace:'mail/daily',text:'run'};
   assert.equal((await api(request(first))).status,202);assert.equal((await api(request(first))).status,202);
   assert.equal(accepted[0].conversationId,'chat');assert.match(accepted[0].executionScope,/^system:[a-f0-9]{64}$/);
-  assert.equal(accepted[0].executionScope,accepted[1].executionScope);assert.equal(accepted[0].payload.conversationType,'group');
+  assert.equal(accepted[0].executionScope,accepted[1].executionScope);assert.deepEqual(accepted[0].payload,{text:'run',source:'api',callerId:'tester',executionNamespace:'mail/daily'});
   await assert.rejects(api(request({...first,conversationId:'unknown'})),{code:'conversation_type_unknown',status:422});
   await assert.rejects(api(request({...first,conversationId:'chat',executionNamespace:'bad space'})),{code:'invalid_execution_namespace'});
 });

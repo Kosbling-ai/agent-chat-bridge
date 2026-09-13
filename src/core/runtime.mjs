@@ -2,7 +2,7 @@ import { splitReplyCards } from '../channels/feishu/reply-card.mjs';
 import { randomUUID } from 'node:crypto';
 import { feishuEventIdentity } from '../channels/feishu/normalize.mjs';
 import { safeObserver } from '../logger.mjs';
-import { extractFinalAnswer, buildConversationPrompt } from './format.mjs';
+import { extractFinalAnswer, buildConversationPrompt, buildSystemRunPrompt } from './format.mjs';
 import { extractMessageText } from '../channels/feishu/media.mjs';
 import { createAnswerProjection } from './answer-projection.mjs';
 import { createRecoveryHandler } from './recovery.mjs';
@@ -33,8 +33,10 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     : [row.connectionId ?? connectionId, row.conversationId]);
   const stopController = new AbortController();
   const scope = (conversationId, executionScope = '') => ({ connectionId, conversationId, executionScope });
-  const outputPolicy = (job, payload) => {
-    const conversationType = payload.event?.conversationType ?? payload.conversationType;
+  const outputPolicy = async (job, payload) => {
+    const configuredGroup = config.routing.groups.some(group => group.conversationId === job.conversationId);
+    const conversationType = payload.event?.conversationType ?? (configuredGroup ? 'group'
+      : await store.getConversationType({ connectionId,conversationId:job.conversationId }));
     const groupOutputAllowed = conversationType === 'group' && (config.feishu.outboundGroupChatIds ?? []).includes(job.conversationId);
     return { conversationType, groupOutputAllowed, enabled: conversationType === 'p2p' || groupOutputAllowed };
   };
@@ -103,7 +105,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
     let text = await durableFinalAnswer(job, attempt, turn);
     const payload = parse(job.payload);
     const artifactScope = { ...scope(job.conversationId,job.executionScope), runId: job.id };
-    const policy = outputPolicy(job,payload);
+    const policy = await outputPolicy(job,payload);
     let output;
     if (outbound && policy.enabled) {
       const native = await store.getAgentAttempt({ id: job.id });
@@ -141,7 +143,7 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
         }
       }
       const payload = parse(job.payload);
-      const policy = outputPolicy(job,payload);
+      const policy = await outputPolicy(job,payload);
       const outboxDir = outbound && policy.enabled ? await outbound.directory({ ...scope(job.conversationId,job.executionScope), runId: job.id }) : undefined;
       let prepared;
       if (media && payload.event && !await store.getAgentAttempt({ id: job.id })) {
@@ -169,9 +171,8 @@ export function createRuntime({ config, store, codex, chat, media, outbound, wor
       }
       const promptText = payload.event ? buildConversationPrompt({ event: payload.event,
         text: prepared ? [prepared.text, prepared.addendum].filter(Boolean).join('\n\n') : payload.text,
-        newThread: false, group: config.routing.groups.find(group => group.conversationId === job.conversationId) })
-        : [`【系统任务】`, payload.executionNamespace ? `任务命名空间：${payload.executionNamespace}` : '', `投递 chat_id：${job.conversationId}`,
-          outboxDir ? `回发文件目录：${outboxDir}` : '', payload.text].filter(Boolean).join('\n');
+        newThread: false, outboxDir, group: config.routing.groups.find(group => group.conversationId === job.conversationId) })
+        : buildSystemRunPrompt({ text:payload.text,executionNamespace:payload.executionNamespace,conversationId:job.conversationId,outboxDir });
       if (steer && await steer(job, promptText)) return;
       attempt = await store.beginAgentAttempt({ id: job.id, leaseToken: job.leaseToken, agentId: 'codex' });
       if (attempt.recoveryRequired) {
