@@ -106,6 +106,18 @@ test('generation fences late callbacks and a fault rebuild never replays an RPC'
   await lifecycle.close();
 });
 
+test('current generation sink rejection propagates to the adapter without exposing its error', async () => {
+  const callbacks = []; const counters = { created: 0, closed: 0 };
+  const lifecycle = createCodexLifecycle({ idleMs: 10000, rebuildDelaysMs: [0, 0, 0, 0, 0] }, {
+    adapterFactory: fakeFactory([{}], callbacks, counters),
+    eventSink: async () => { throw new Error('sensitive persistence detail'); },
+  });
+  await lifecycle.initialize();
+  await assert.rejects(callbacks[0].onNotification({ method: 'turn/completed' }), error =>
+    error.code === 'codex_lifecycle_sink_failed' && !error.message.includes('sensitive'));
+  await lifecycle.close();
+});
+
 test('unconfirmed old close blocks replacement and five failed starts exhaust the budget', async () => {
   {
     const callbacks = []; const counters = { created: 0, closed: 0 };

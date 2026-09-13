@@ -76,7 +76,10 @@ export function createCodexLifecycle(options, dependencies = {}) {
   async function emit(kind, value, childGeneration) {
     if (childGeneration !== generation || stopping) return;
     try { await eventSink({ kind, generation: childGeneration, value }); }
-    catch { lifecycle('error', 'codex_lifecycle_sink', 'failed', 'codex_lifecycle_sink_failed'); }
+    catch {
+      lifecycle('error', 'codex_lifecycle_sink', 'failed', 'codex_lifecycle_sink_failed');
+      throw lifecycleError('codex_lifecycle_sink_failed', { outcome: 'unknown' });
+    }
   }
   function clearIdleTimer() { if (idleTimer) clearTimer(idleTimer); idleTimer = undefined; }
   function clearStableTimer() { if (stableTimer) clearTimer(stableTimer); stableTimer = undefined; }
