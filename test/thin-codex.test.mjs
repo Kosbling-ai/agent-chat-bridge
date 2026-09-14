@@ -23,10 +23,15 @@ class FakeChild extends EventEmitter {
     this.stdout = new FakeStream(); this.stderr = new FakeStream(); this.stderr.resume = () => {};
     this.stdin = new FakeStream(); this.stdin.writable = true; this.stdin.writableLength = 0;
     this.stdin.write = (line) => { handler(JSON.parse(line), this); return true; };
-    this.stdin.end = () => { this.stdin.writable = false; setImmediate(() => { this.exitCode = 0; this.emit('exit', 0, null); }); };
-    this.kill = (signal) => { this.signalCode = signal; setImmediate(() => this.emit('exit', null, signal)); };
+    this.stdin.end = () => { this.stdin.writable = false; if (this.exitCode == null && this.signalCode == null) setImmediate(() => this.exit(0, null)); };
+    this.kill = (signal) => { if (this.exitCode == null && this.signalCode == null) setImmediate(() => this.exit(null, signal)); };
   }
   send(value) { this.stdout.emit('data', `${JSON.stringify(value)}\n`); }
+  exit(code, signal = null) {
+    if (this.exitCode != null || this.signalCode != null) return;
+    this.exitCode = code; this.signalCode = signal; this.stdin.writable = false;
+    this.emit('exit', code, signal);
+  }
 }
 
 function memoryStore(initial = []) {
@@ -49,12 +54,14 @@ function fakeRuntime({ resumeTurns = [], readTurns = [], readThread = {}, comple
   const children = []; const calls = []; const envs = []; const args = [];
   const spawnImpl = (_bin, childArgs, options) => {
     args.push(childArgs); envs.push(options.env);
-    const loaded = new Set();
+    const loaded = new Set(); let initialized = false;
     const child = new FakeChild((message, instance) => {
       calls.push(message);
       if (hangMethods.has(message.method)) return;
       const respond = (result, delayMs = 0) => setTimeout(() => instance.send({ id: message.id, result }), delayMs);
       if (message.method === 'initialize') respond({});
+      else if (message.method === 'initialized') { initialized = true; }
+      else if (!initialized) instance.send({ id: message.id, error: { code: -32000, message: 'SYNTHETIC_SECRET not initialized' } });
       else if (rejectMethods.has(message.method)) {
         const error = rejectMethods.get(message.method);
         setImmediate(() => instance.send({ id: message.id, error: typeof error === 'function' ? error(message) : error }));
@@ -107,11 +114,73 @@ test('app-server starts lazily with a controlled environment and explicit policy
     const client = new CodexAppServerClient({ config: config(cwd), childEnv: { PATH: '/safe/bin', HTTPS_PROXY: 'http://proxy.invalid' }, spawnImpl: runtime.spawnImpl });
     assert.equal(runtime.children.length, 0);
     await client.request('thread/start', {});
+    assert.deepEqual(runtime.calls.slice(0, 3).map(call => call.method), ['initialize', 'initialized', 'thread/start']);
+    assert.equal(Object.hasOwn(runtime.calls[1], 'id'), false);
+    assert.equal(Object.hasOwn(runtime.calls[1], 'params'), false);
     assert.deepEqual(runtime.envs[0], { PATH: '/safe/bin', HTTPS_PROXY: 'http://proxy.invalid', CODEX_HOME: join(cwd, 'home') });
     assert.ok(runtime.args[0].includes('sandbox_workspace_write.network_access=false'));
     assert.ok(runtime.args[0].includes('shell_environment_policy.inherit=none'));
     await client.close();
   } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test('transport exits expose bounded lifecycle facts without provider output', async t => {
+  const cases = [
+    { name: 'initialize', request: ['thread/resume', { threadId: 'thread-existing' }], exitMethod: 'initialize',
+      code: 'CODEX_APP_SERVER_INITIALIZE_EXITED', phase: 'initialize', rpcMethod: 'initialize', outcome: 'rejected' },
+    { name: 'resume', request: ['thread/resume', { threadId: 'thread-existing' }], exitMethod: 'thread/resume',
+      code: 'CODEX_APP_SERVER_RPC_EXITED', phase: 'thread_resume', rpcMethod: 'thread/resume', outcome: 'rejected' },
+    { name: 'turn start', request: ['turn/start', { threadId: 'thread-existing', input: [] }], exitMethod: 'turn/start',
+      code: 'CODEX_APP_SERVER_RPC_EXITED', phase: 'turn_start', rpcMethod: 'turn/start', outcome: 'unknown' },
+  ];
+  for (const value of cases) await t.test(value.name, async () => {
+    const logs = [];
+    let initialized = false;
+    const child = new FakeChild((message, instance) => {
+      if (message.method === 'initialize' && value.exitMethod === 'initialize') {
+        instance.stderr.emit('data', 'SYNTHETIC_SECRET_STDERR');
+        instance.exit(12); return;
+      }
+      if (message.method === 'initialize') { instance.send({ id: message.id, result: {} }); return; }
+      if (message.method === 'initialized') { initialized = true; return; }
+      assert.equal(initialized, true, 'request must follow the initialized notification');
+      if (message.method === value.exitMethod) {
+        instance.stderr.emit('data', 'SYNTHETIC_SECRET_STDERR');
+        instance.exit(12);
+      }
+    });
+    const client = new CodexAppServerClient({ config: config('/private/tmp'), spawnImpl: () => child, log: (...args) => logs.push(args) });
+    await assert.rejects(client.request(...value.request), error => {
+      assert.deepEqual({ code: error.code, phase: error.phase, rpcMethod: error.rpcMethod,
+        outcome: error.outcome, exitCode: error.exitCode }, { code: value.code, phase: value.phase,
+        rpcMethod: value.rpcMethod, outcome: value.outcome, exitCode: 12 });
+      assert.doesNotMatch(JSON.stringify(error), /SYNTHETIC_SECRET/);
+      return true;
+    });
+    assert.equal(logs.filter(([, event]) => event.operation === 'app_server_exit').length, 1);
+    assert.doesNotMatch(JSON.stringify(logs), /SYNTHETIC_SECRET/);
+    await client.close();
+  });
+
+  const logs = [];
+  const client = new CodexAppServerClient({ config: config('/private/tmp'),
+    spawnImpl: () => { throw new Error('SYNTHETIC_SECRET_SPAWN'); }, log: (...args) => logs.push(args) });
+  await assert.rejects(client.request('thread/resume', { threadId: 'thread-existing' }), error => {
+    assert.deepEqual({ code: error.code, phase: error.phase, rpcMethod: error.rpcMethod, outcome: error.outcome },
+      { code: 'CODEX_APP_SERVER_SPAWN_FAILED', phase: 'spawn', rpcMethod: 'initialize', outcome: 'rejected' });
+    return true;
+  });
+  assert.equal(logs.filter(([, event]) => event.operation === 'app_server_transport').length, 1);
+  assert.doesNotMatch(JSON.stringify(logs), /SYNTHETIC_SECRET/);
+});
+
+test('explicit close emits no transport failure log', async () => {
+  const logs = [];
+  const runtime = fakeRuntime();
+  const client = new CodexAppServerClient({ config: config('/private/tmp'), spawnImpl: runtime.spawnImpl, log: (...args) => logs.push(args) });
+  await client.request('thread/read', { threadId: 'thread-existing' });
+  await client.close();
+  assert.equal(logs.some(([, event]) => event.operation === 'app_server_exit' || event.operation === 'app_server_transport'), false);
 });
 
 test('executor uses the schema reviewer enum for new and resumed threads and turns', async () => {
@@ -143,6 +212,7 @@ test('RPC rejection exposes only a stable code and request stage', async () => {
   const logs = [];
   const child = new FakeChild((message, instance) => {
     if (message.method === 'initialize') instance.send({ id: message.id, result: {} });
+    else if (message.method === 'initialized') return;
     else instance.send({ id: message.id, error: { code: -32602, message: 'SYNTHETIC_SECRET provider detail' } });
   });
   const client = new CodexAppServerClient({ config: config('/private/tmp'), spawnImpl: () => child, log: (...args) => logs.push(args) });
@@ -168,6 +238,7 @@ test('client-safe RPC reasons retain mismatch recovery boundaries', async () => 
   function clientFor(handler) {
     const child = new FakeChild((message, instance) => {
       if (message.method === 'initialize') instance.send({ id: message.id, result: {} });
+      else if (message.method === 'initialized') return;
       else handler(message, instance);
     });
     return new CodexAppServerClient({ config: config('/private/tmp'), spawnImpl: () => child });

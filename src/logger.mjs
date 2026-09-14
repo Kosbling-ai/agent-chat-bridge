@@ -6,7 +6,7 @@ export function safeObserver(callback = () => {}) {
   };
 }
 export function createLogger(stream = process.stdout, { component = 'service', reportError } = {}) {
-  return (level, operation, status, { code, durationMs, port, rpcMethod, stage, runId, attempt, maxAttempts, nextRetryAt } = {}) => {
+  return (level, operation, status, { code, durationMs, port, rpcMethod, stage, runId, attempt, maxAttempts, nextRetryAt, exitCode, signal } = {}) => {
     const identifier = (value, max = 96) => typeof value === 'string' && value.length <= max && /^[A-Za-z0-9_:/.-]+$/.test(value) ? value : undefined;
     const boundedInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max ? value : undefined;
     const event = {
@@ -21,6 +21,8 @@ export function createLogger(stream = process.stdout, { component = 'service', r
       ...(boundedInteger(attempt, 0, 10_000) !== undefined ? { attempt } : {}),
       ...(boundedInteger(maxAttempts, 1, 10) !== undefined ? { max_attempts: maxAttempts } : {}),
       ...(boundedInteger(nextRetryAt, 0, Number.MAX_SAFE_INTEGER) !== undefined ? { next_retry_at: nextRetryAt } : {}),
+      ...(boundedInteger(exitCode, 0, 255) !== undefined ? { exit_code: exitCode } : {}),
+      ...(identifier(signal, 32)?.startsWith('SIG') ? { signal } : {}),
     };
     stream.write(`${JSON.stringify(event)}\n`);
     if (level === 'error' && reportError) {

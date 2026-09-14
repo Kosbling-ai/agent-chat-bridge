@@ -136,6 +136,24 @@ test('structured retry logs retain only bounded safe execution facts', () => {
   });
   assert.equal(JSON.stringify(output).includes('SYNTHETIC_SECRET'), false);
 });
+test('transport logs retain bounded exit facts and drop unsafe fields', () => {
+  const output = [];
+  const log = createLogger({ write: value => output.push(JSON.parse(value)) });
+  log('warning', 'app_server_exit', 'failed', {
+    code: 'CODEX_APP_SERVER_RPC_EXITED', rpcMethod: 'thread/resume', stage: 'thread_resume',
+    exitCode: 12, signal: 'SIGTERM', stderr: 'SYNTHETIC_SECRET', providerMessage: 'SYNTHETIC_SECRET',
+  });
+  assert.deepEqual(output[0], {
+    timestamp: output[0].timestamp, level: 'warning', module: 'bridge', component: 'service',
+    operation: 'app_server_exit', status: 'failed', code: 'CODEX_APP_SERVER_RPC_EXITED',
+    rpc_method: 'thread/resume', stage: 'thread_resume', exit_code: 12, signal: 'SIGTERM',
+  });
+  assert.equal(JSON.stringify(output).includes('SYNTHETIC_SECRET'), false);
+
+  log('warning', 'app_server_exit', 'failed', { exitCode: -1, signal: 'bad signal', stderr: 'SYNTHETIC_SECRET' });
+  assert.equal(Object.hasOwn(output[1], 'exit_code'), false);
+  assert.equal(Object.hasOwn(output[1], 'signal'), false);
+});
 test('SDK request wrapper enforces time, redirects and size without retries', async () => {
   let calls = 0;
   const client = boundedFeishuHttp({ request: async options => { calls++; assert.equal(options.timeout, 10000); assert.equal(options.maxRedirects, 0); return {}; } });

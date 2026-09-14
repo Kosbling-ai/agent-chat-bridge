@@ -123,6 +123,8 @@ export async function startService({ config, configPath, env = process.env, log,
       code: event.error_code || event.code,
       rpcMethod: event.rpc_method,
       stage: event.stage,
+      exitCode: event.exitCode,
+      signal: event.signal,
     });
     const executorConfig = {
       bin,

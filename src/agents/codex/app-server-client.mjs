@@ -5,6 +5,32 @@ function emitLog(log, level, operation, status, detail = {}) {
   try { log?.(level, { module: 'agent-chat-bridge', component: 'codex-app-server', operation, status, ...detail }); } catch { /* logging is observational */ }
 }
 
+const methodStage = method => ({
+  initialize: 'initialize',
+  initialized: 'initialize',
+  'thread/start': 'thread_start',
+  'thread/resume': 'thread_resume',
+  'thread/read': 'thread_read',
+  'turn/start': 'turn_start',
+  'turn/steer': 'turn_steer',
+  'turn/interrupt': 'turn_interrupt',
+}[method] || 'rpc');
+
+const uncertainMethod = method => new Set([
+  'thread/start', 'turn/start', 'turn/steer', 'turn/interrupt',
+]).has(method);
+
+function transportError(code, { method = 'unknown', phase = methodStage(method), exitCode, signal } = {}) {
+  const error = new Error('Codex app-server transport failed');
+  error.code = code;
+  error.outcome = uncertainMethod(method) ? 'unknown' : 'rejected';
+  error.rpcMethod = method;
+  error.phase = phase;
+  if (Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255) error.exitCode = exitCode;
+  if (typeof signal === 'string' && /^SIG[A-Z0-9]+$/.test(signal)) error.signal = signal;
+  return error;
+}
+
 export function codexAppServerArgs(config = {}) {
   return [
     'app-server', '--listen', 'stdio://',
@@ -55,30 +81,47 @@ export class CodexAppServerClient {
 
   async start() {
     this.lifecycle.assertRunning();
-    const child = this.spawnImpl(this.config.bin, codexAppServerArgs(this.config), {
-      cwd: this.config.cwd,
-      env: { ...this.childEnv },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
-    });
+    let child;
+    try {
+      child = this.spawnImpl(this.config.bin, codexAppServerArgs(this.config), {
+        cwd: this.config.cwd,
+        env: { ...this.childEnv },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+      });
+    } catch {
+      const error = transportError('CODEX_APP_SERVER_SPAWN_FAILED', { method: 'initialize', phase: 'spawn' });
+      emitLog(this.log, 'warning', 'app_server_transport', 'failed', {
+        code: error.code, rpc_method: error.rpcMethod, stage: error.phase,
+      });
+      throw error;
+    }
     this.child = child;
     this.ready = false;
     this.stdoutBuffer = '';
     child.stdout.setEncoding?.('utf8');
     child.stderr.setEncoding?.('utf8');
-    child.stdin.on('error', (error) => { if (this.child === child && !this.closing) this.fail(error, child); });
+    child.stdin.on('error', () => { if (this.child === child && !this.closing) this.fail(child); });
     child.stdout.on('data', (chunk) => this.handleStdout(chunk, child));
     child.stderr.on('data', () => {}); // drain without retaining possibly sensitive output
-    child.on('error', (error) => { if (this.child === child) this.fail(error, child); });
-    child.once('exit', (code, signal) => this.handleExit(new Error(`codex app-server exited${code == null ? '' : ` code=${code}`}${signal ? ` signal=${signal}` : ''}`), child));
+    child.on('error', () => { if (this.child === child && !this.closing) this.fail(child); });
+    child.once('exit', (code, signal) => this.handleExit(code, signal, child));
     await this.request('initialize', {
-      clientInfo: { name: 'agent-chat-bridge', version: this.config.clientVersion || '0.2.3' },
+      clientInfo: { name: 'agent-chat-bridge', version: this.config.clientVersion || '0.2.4' },
       capabilities: { experimentalApi: true },
     }, { skipStart: true });
-    if (this.child !== child) throw new Error('codex app-server child changed during initialize');
+    if (this.child !== child) throw transportError('CODEX_APP_SERVER_INITIALIZE_EXITED', { method: 'initialize' });
+    this.notify('initialized');
     this.ready = true;
     this.fault = null;
     emitLog(this.log, 'info', 'app_server_start', 'succeeded');
+  }
+
+  notify(method) {
+    const child = this.child;
+    if (!child?.stdin?.writable) throw transportError('CODEX_APP_SERVER_INITIALIZE_FAILED', { method });
+    try { child.stdin.write(`${JSON.stringify({ method })}\n`); }
+    catch { throw transportError('CODEX_APP_SERVER_INITIALIZE_FAILED', { method }); }
   }
 
   async request(method, params = {}, { skipStart = false, timeoutMs } = {}) {
@@ -91,7 +134,7 @@ export class CodexAppServerClient {
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
         const error = new Error(`codex app-server ${method} timed out after ${duration}ms`);
-        error.code = 'CODEX_RPC_TIMEOUT'; error.outcome = 'unknown'; reject(error); this.fail(error, child);
+        error.code = 'CODEX_RPC_TIMEOUT'; error.outcome = 'unknown'; reject(error); this.fail(child);
       }, duration);
       timer.unref?.();
       this.pending.set(id, {
@@ -102,7 +145,7 @@ export class CodexAppServerClient {
       });
     });
     try { child.stdin.write(`${JSON.stringify({ id, method, params })}\n`); }
-    catch (error) { this.rejectPending(id, error); this.fail(error, child); }
+    catch (error) { this.rejectPending(id, error); this.fail(child); }
     return promise;
   }
 
@@ -161,20 +204,33 @@ export class CodexAppServerClient {
       onEscalate: (signal) => emitLog(this.log, 'warning', 'app_server_close', 'escalating', { reason, signal }),
     }).then(async () => {
       await this.notificationChain;
-      if (this.child === child) this.handleExit(new Error('codex app-server closed'), child);
+      if (this.child === child) this.handleExit(child.exitCode, child.signalCode, child);
       this.closing = null;
       emitLog(this.log, 'info', 'app_server_close', 'succeeded', { reason, durationMs: this.now() - startedAt });
     });
     return this.closing;
   }
 
-  fail(error, child) {
+  fail(child) {
     if (this.child !== child) return;
+    const pending = [...this.pending.values()];
+    const first = pending[0] || { method: this.starting ? 'initialize' : 'unknown' };
+    const error = transportError('CODEX_APP_SERVER_TRANSPORT_FAILED', first);
     this.ready = false;
     this.fault = 'rpc_failure';
-    this.rejectAll(error);
+    emitLog(this.log, 'warning', 'app_server_transport', 'failed', {
+      code: error.code, rpc_method: error.rpcMethod, stage: error.phase,
+    });
+    this.rejectTransport('CODEX_APP_SERVER_TRANSPORT_FAILED');
     this.notifyDisconnect(error, child);
     this.close('rpc_failure').catch(() => emitLog(this.log, 'error', 'app_server_close', 'failed'));
+  }
+
+  rejectTransport(code, detail = {}) {
+    for (const [id, pending] of this.pending) {
+      this.pending.delete(id); clearTimeout(pending.timer);
+      pending.reject(transportError(code, { ...detail, method: pending.method, phase: methodStage(pending.method) }));
+    }
   }
 
   rejectAll(error) {
@@ -183,10 +239,23 @@ export class CodexAppServerClient {
     this.pending.clear();
   }
 
-  handleExit(error, child) {
+  handleExit(exitCode, signal, child) {
     if (this.child !== child) return;
-    if (!this.closing) this.fault = 'unexpected_exit';
-    this.ready = false; this.child = null; this.rejectAll(error); this.notifyDisconnect(error, child);
+    const normalClose = Boolean(this.closing);
+    const pending = [...this.pending.values()];
+    const first = pending[0] || { method: this.starting ? 'initialize' : 'unknown' };
+    const code = first.method === 'initialize' ? 'CODEX_APP_SERVER_INITIALIZE_EXITED' : 'CODEX_APP_SERVER_RPC_EXITED';
+    const error = transportError(normalClose ? 'CODEX_APP_SERVER_CLOSED' : code, { ...first, exitCode, signal, phase: normalClose ? 'shutdown' : methodStage(first.method) });
+    if (!normalClose) {
+      this.fault = 'unexpected_exit';
+      emitLog(this.log, 'warning', 'app_server_exit', 'failed', {
+        code: error.code, rpc_method: error.rpcMethod, stage: error.phase,
+        exitCode: error.exitCode, signal: error.signal,
+      });
+    }
+    this.ready = false; this.child = null;
+    this.rejectTransport(error.code, { exitCode, signal, ...(normalClose ? { phase: 'shutdown' } : {}) });
+    this.notifyDisconnect(error, child);
   }
 
   notifyDisconnect(error, child) {

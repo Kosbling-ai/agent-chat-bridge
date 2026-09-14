@@ -36,6 +36,7 @@ const send=value=>process.stdout.write(JSON.stringify(value)+'\\n');
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const message=JSON.parse(line);
  if(message.method==='initialize') { writeFileSync(process.env.OBSERVED_FILE,JSON.stringify(process.env)); send({id:message.id,result:{}}); }
+ else if(message.method==='initialized') {}
  else if(message.method==='thread/start') send({id:message.id,result:{thread:{id:'thread-1'}}});
  else if(message.method==='thread/resume'&&message.params.threadId==='log-reject') send({id:message.id,error:{code:-32000,message:'active writer SYNTHETIC_SECRET'}});
  else if(message.method==='turn/start') { writeFileSync(process.env.OBSERVED_FILE+'.turn','started'); send({id:message.id,result:{turn:{id:'turn-1'}}}); }

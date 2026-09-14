@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.4] — Unreleased
+
+- Complete the Codex app-server handshake by sending the protocol `initialized` notification after a successful `initialize` response.
+- Classify spawn, initialization and pending-RPC child exits with stable bridge codes plus bounded `phase`, `rpcMethod`, `exitCode` and `signal` facts. Provider text, stderr, prompts and environment values remain outside persisted and structured diagnostics.
+- Keep unconfirmed native mutations conservative: a child exit during turn start remains `unknown`, while an expected explicit client close remains quiet.
+
+No database migration is added. Validation uses strict synthetic child-process fixtures; it does not establish that the previously observed local child exit was caused by the missing notification, and no real message or model acceptance was run.
+
 ## [0.2.3] — Unreleased
 
 - Keep the owned Codex app-server open while the bridge service remains running by default. This removes the 60-second idle child close without adding keepalive traffic or changing native writer-lock behavior.
